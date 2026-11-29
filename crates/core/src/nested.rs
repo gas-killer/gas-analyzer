@@ -580,6 +580,11 @@ fn forget_overwritten(
 /// Every condition depends only on the trace and on `is_nestable`, which callers must answer
 /// from state at the traced block so every prover splits the trace the same way.
 ///
+/// Nesting is priced as if every stateless read is pinned by its code, so callers resolve the
+/// frames' code markers ([`crate::observe::resolve_code_sizes`]) against the traced state. A
+/// caller that will check reads by running them instead must split with
+/// [`compute_frame_tree_canonical_running_reads`], or frames nest for gas they then spend.
+///
 /// Each nested frame's program gets its own slices: before every boundary (`CALL`, `CREATE`,
 /// `NESTED`) its target is brought to the canonical image, and a final slice re-asserts every
 /// slot the target's image holds when the frame returns. A callee that reverts natively yields
@@ -1308,19 +1313,21 @@ fn split_frame_tree(
 }
 
 /// `updates` as a program settles. With `reads_pinned`, each stateless read keeps its code
-/// markers, which become code checks, and drops the `STATICCALL_CHECK` they replace; otherwise
-/// it keeps the check and drops the markers.
+/// markers, which become code checks, and drops the `STATICCALL_CHECK` they replace; an
+/// account's code is checked once however many reads ran it. Otherwise each read keeps its
+/// check and drops its markers.
 fn settled_program(updates: &[StateUpdate], reads_pinned: bool) -> Vec<StateUpdate> {
     let marker = |i: usize| updates.get(i).is_some_and(crate::observe::is_code_marker);
+    let mut checked = HashSet::new();
     updates
         .iter()
         .enumerate()
-        .filter(|(i, update)| {
-            if reads_pinned {
-                !(matches!(update, StateUpdate::StaticCallCheck(_)) && marker(i + 1))
-            } else {
-                !marker(*i)
+        .filter(|(i, update)| match update {
+            StateUpdate::StaticCallCheck(_) if reads_pinned => !marker(i + 1),
+            StateUpdate::CodehashCheck(code) if marker(*i) => {
+                reads_pinned && checked.insert(code.account)
             }
+            _ => true,
         })
         .map(|(_, update)| update.clone())
         .collect()
@@ -2098,6 +2105,37 @@ mod tests {
         .expect("frame tree");
         assert_eq!(tree.frames.len(), 1, "{:?}", tree.frames[0].updates);
         assert_eq!(kinds(&tree.frames[0].updates), ["STORE", "CALL"]);
+    }
+
+    /// Two reads that ran the same code settle as one check of it, so they're priced as one.
+    #[test]
+    fn reads_of_the_same_code_settle_as_one_code_check() {
+        // Two reads of C with different results, so neither check replaces the other.
+        let read = |exit_op: &str, success: bool| {
+            vec![
+                staticcall(1, C),
+                log("CALLDATALOAD", 2, 950_000, &[U256::ZERO], 0),
+                exit(exit_op, 2),
+                resume(1, 900_000, success),
+            ]
+        };
+        let tree = split([read("RETURN", true), read("REVERT", false)].concat(), &[]);
+        let updates = &tree.frames[0].updates;
+        let markers = |u: &[StateUpdate]| {
+            u.iter()
+                .filter(|u| crate::observe::is_code_marker(u))
+                .count()
+        };
+        assert_eq!(markers(updates), 2, "{updates:?}");
+        let pinned = settled_program(updates, true);
+        assert_eq!(markers(&pinned), 1, "{pinned:?}");
+        assert!(
+            !pinned
+                .iter()
+                .any(|u| matches!(u, StateUpdate::StaticCallCheck(_)))
+        );
+        let run = settled_program(updates, false);
+        assert_eq!(markers(&run), 0, "{run:?}");
     }
 
     /// A historical transaction's code can't be fetched as it ran, so a hypothetical tree
