@@ -89,15 +89,17 @@ jobs:
 
       # Staged only: the version stays hidden until a maintainer runs `npm stage approve`, which requires 2FA.
       # A staged version isn't visible to `npm view` until approved, so a push while one awaits approval
-      # tries to stage it again; that refusal is expected, not a failure.
+      # tries to stage it again; that refusal is expected, not a failure. So is npm refusing a version it
+      # has already published, which `npm view` can miss (one since unpublished, say): the version wasn't
+      # bumped, so there is nothing to release.
       - name: Stage on npm
         run: |
           set +e
           out=$(npm stage publish ./crates/wasm/pkg --access public --tag latest 2>&1)
           status=$?
           echo "$out"
-          if [[ $status -ne 0 ]] && grep -qiE "already (been )?(staged|exists|published)|cannot publish over|EPUBLISHCONFLICT" <<<"$out"; then
-            echo "::notice::$NPM_PACKAGE@$VERSION is already staged; approve or discard it on npm"
+          if [[ $status -ne 0 ]] && grep -qiE "already (been )?(staged|exists|published)|previously published|cannot publish over|EPUBLISHCONFLICT" <<<"$out"; then
+            echo "::notice::$NPM_PACKAGE@$VERSION is already staged or published; bump crates/wasm/Cargo.toml to release a new one"
             exit 0
           fi
           exit $status
