@@ -368,9 +368,9 @@ async fn execute_command(cli_args: CliArgs) -> Result<()> {
                     skipped_opcodes,
                     ..
                 } = compute_state_updates(trace, Some(to))?;
-                // A mined transaction's code can't be fetched as it ran: check every stateless
-                // read by running it, as the report below does.
-                gas_analyzer_core::observe::unpin_stateless_reads(&mut state_updates)?;
+                // A mined transaction's code can't be fetched as it ran: leave its code reads
+                // unpinned, as the report below does.
+                gas_analyzer_core::observe::drop_unresolved_code_sizes(&mut state_updates)?;
 
                 // Print state updates
                 println!("\n{}", "=== State Updates ===".green().bold());
