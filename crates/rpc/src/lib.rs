@@ -758,6 +758,22 @@ pub fn sets_code(tx: &alloy::rpc::types::TransactionRequest) -> bool {
         .is_some_and(|list| !list.is_empty())
 }
 
+/// The accounts whose code `tx`'s EIP-7702 authorizations may set before the call runs: each
+/// authorization's recovered authority, sorted. One whose signature doesn't recover sets nothing.
+/// Code fetched at a block isn't what such an account ran with, so its code reads aren't pinned
+/// to it (see [`gas_analyzer_core::observe::drop_code_reads_of`]).
+pub fn authorities(tx: &alloy::rpc::types::TransactionRequest) -> Vec<Address> {
+    let mut out: Vec<Address> = tx
+        .authorization_list
+        .iter()
+        .flatten()
+        .filter_map(|auth| auth.recover_authority().ok())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Fill in the code hash of every account whose code a program pins but the trace doesn't show,
 /// fetching the code at `block` (see [`gas_analyzer_core::observe::resolve_code_sizes`]):
 ///

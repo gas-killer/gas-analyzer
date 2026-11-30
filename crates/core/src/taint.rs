@@ -963,6 +963,25 @@ pub(crate) mod tests {
             [journal(steps), canonical(steps)]
         }
 
+        /// [`both`], with the log after each `EXTCODECOPY` showing one zero word of memory: the
+        /// bytes the copy wrote, without which it isn't pinned.
+        fn both_with_copied_memory(steps: &[(u64, &str, &[u64])]) -> [Vec<StateUpdate>; 2] {
+            let mut frame = trace(steps);
+            for at in 1..frame.struct_logs.len() {
+                if frame.struct_logs[at - 1].op.as_ref() == "EXTCODECOPY" {
+                    frame.struct_logs[at].memory = Some(vec!["00".repeat(32)]);
+                }
+            }
+            [
+                crate::compute_state_updates(frame.clone(), Some(TARGET))
+                    .expect("journal walk")
+                    .state_updates,
+                crate::compute_state_updates_canonical(frame, TARGET)
+                    .expect("canonical walk")
+                    .0,
+            ]
+        }
+
         fn checks(updates: &[StateUpdate]) -> usize {
             updates.iter().filter(|u| u.is_check()).count()
         }
@@ -1007,7 +1026,7 @@ pub(crate) mod tests {
                 (1, "SSTORE", &[1, 9]),
                 (1, "STOP", &[]),
             ]);
-            for updates in both(&steps) {
+            for updates in both_with_copied_memory(&steps) {
                 assert!(
                     matches!(updates.as_slice(), [StateUpdate::CodehashCheck(c), StateUpdate::Store(_)]
                         if c.account == account),
@@ -1041,7 +1060,7 @@ pub(crate) mod tests {
                 (1, "SSTORE", &[1, 9]),
                 (1, "STOP", &[]),
             ]);
-            for updates in both(&steps) {
+            for updates in both_with_copied_memory(&steps) {
                 assert!(
                     !updates
                         .iter()
@@ -1050,6 +1069,47 @@ pub(crate) mod tests {
                 );
                 assert!(
                     updates.iter().any(|u| matches!(u, StateUpdate::Store(_))),
+                    "{updates:?}"
+                );
+            }
+        }
+
+        /// A deployment a failed frame rolled back never happened, so a later copy of that
+        /// address is pinned like any other.
+        #[test]
+        fn a_copy_of_a_rolled_back_deployment_is_pinned() {
+            let account = Address::from_word(U256::from(0x1234).into());
+            // CALL a callee that deploys 0x1234, then reverts with data; the caller carries on,
+            // then copies and stores 0x1234's code.
+            let mut steps = super::call_steps(1, "CALL");
+            steps.extend([
+                (2, "PUSH1", &[][..]),
+                (2, "PUSH1", &[0]),
+                (2, "PUSH1", &[0, 0]),
+                (2, "CREATE", &[0, 0, 0]),
+                (3, "STOP", &[]),
+                (2, "POP", &[0x1234]),
+                (2, "PUSH1", &[]),
+                (2, "PUSH1", &[0x2a]),
+                (2, "MSTORE", &[0, 0x2a]),
+                (2, "PUSH1", &[]),
+                (2, "PUSH1", &[0x20]),
+                (2, "REVERT", &[0, 0x20]),
+                (1, "POP", &[0]),
+            ]);
+            steps.extend(super::CODE_COPY);
+            steps.extend([
+                (1, "PUSH1", &[][..]),
+                (1, "MLOAD", &[0]),
+                (1, "PUSH1", &[9]),
+                (1, "SSTORE", &[1, 9]),
+                (1, "STOP", &[]),
+            ]);
+            for updates in both_with_copied_memory(&steps) {
+                assert!(
+                    updates.iter().any(
+                        |u| matches!(u, StateUpdate::CodehashCheck(c) if c.account == account)
+                    ),
                     "{updates:?}"
                 );
             }

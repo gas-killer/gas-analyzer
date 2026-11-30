@@ -60,7 +60,7 @@ use gas_analyzer_core::{
     TraceExtract, compute_state_updates, drop_unresolved_code_sizes, encode_state_updates_to_abi,
     encode_state_updates_to_sol, unpin_stateless_reads,
 };
-use gas_analyzer_rpc::{get_tx_trace, resolve_code_hashes, sets_code};
+use gas_analyzer_rpc::{authorities, get_tx_trace, resolve_code_hashes, sets_code};
 
 // ============================================================================
 // Report Types
@@ -781,6 +781,7 @@ pub async fn call_to_encoded_state_updates_with_gas_estimate(
         None => upstream.get_block_number().await?,
     };
     let authorizes = sets_code(&tx_request);
+    let authorities = authorities(&tx_request);
     let trace = get_trace_from_call(url, tx_request, Some(block_height)).await?;
     let TraceExtract {
         mut state_updates,
@@ -788,9 +789,10 @@ pub async fn call_to_encoded_state_updates_with_gas_estimate(
         ..
     } = compute_state_updates(trace, Some(contract_address))?;
     // EIP-7702 authorizations change code before the call runs, so the block's code isn't what
-    // ran: check stateless reads by running them.
+    // ran: check stateless reads by running them, and leave the authorities' code reads unpinned.
     if authorizes {
         unpin_stateless_reads(&mut state_updates)?;
+        gas_analyzer_core::observe::drop_code_reads_of(&mut state_updates, &authorities);
     }
     // The program pins a code size, or the code a stateless read ran, as the code's hash, read
     // at the block the call ran on.

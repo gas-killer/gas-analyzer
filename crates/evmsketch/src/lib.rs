@@ -149,7 +149,7 @@ use gas_analyzer_core::nested::{
     FrameProgram, NestingCostModel, compute_frame_tree_canonical,
     compute_frame_tree_canonical_running_reads, without_nested_ops,
 };
-use gas_analyzer_core::observe::unpin_stateless_reads;
+use gas_analyzer_core::observe::{drop_code_reads_of, unpin_stateless_reads};
 use gas_analyzer_core::sim_profile::STATE_TRACKER_SLOT;
 use gas_analyzer_core::{
     Opcode, PrestateEligibility, SignatureType, StateUpdate, build_state_updates_from_prestate,
@@ -160,10 +160,10 @@ use gas_analyzer_core::{
 use gas_analyzer_estimator::SimEnvOpts;
 pub use gas_analyzer_estimator::{PrecedingTx, reverting_context};
 use gas_analyzer_rpc::{
-    MuxedTraces, get_call_frame_from_call_with_profile, get_observation_from_call_with_profile,
-    get_prestate_diff_and_call_frame_with_profile, get_prestate_diff_from_call_with_profile,
-    get_prestate_from_call_with_profile, get_trace_from_call_with_profile, resolve_code_hashes,
-    sets_code,
+    MuxedTraces, authorities, get_call_frame_from_call_with_profile,
+    get_observation_from_call_with_profile, get_prestate_diff_and_call_frame_with_profile,
+    get_prestate_diff_from_call_with_profile, get_prestate_from_call_with_profile,
+    get_trace_from_call_with_profile, resolve_code_hashes, sets_code,
 };
 
 // ============================================================================
@@ -1365,6 +1365,7 @@ pub async fn call_to_encoded_state_updates_with_evmsketch_profiled(
     // without it.
     let tx_value = tx_request.value.unwrap_or_default();
     let sets_code = sets_code(&tx_request);
+    let authorities = authorities(&tx_request);
 
     // Collect storage hints from the EIP-2930 access list before tx_request
     // is consumed by get_trace_from_call. Address-only entries (no storage keys)
@@ -1406,9 +1407,10 @@ pub async fn call_to_encoded_state_updates_with_evmsketch_profiled(
         parse,
     } = extracted;
     // EIP-7702 authorizations change code before the call runs, so the block's code isn't what
-    // ran: check stateless reads by running them.
+    // ran: check stateless reads by running them, and leave the authorities' code reads unpinned.
     if sets_code {
         unpin_stateless_reads(&mut state_updates)?;
+        drop_code_reads_of(&mut state_updates, &authorities);
     }
     // A read pinned by its code is never run at settlement: its gas leaves the call gas.
     let pinned_gas = resolve_code_hashes(&provider, block_id, &mut state_updates).await?;
@@ -2009,6 +2011,7 @@ pub async fn call_to_frame_tree_with_evmsketch(
     let caller_address = tx_request.from.unwrap_or_default();
     let tx_value = tx_request.value.unwrap_or_default();
     let sets_code = sets_code(&tx_request);
+    let authorities = authorities(&tx_request);
     let block = BlockId::Number(BlockNumberOrTag::Number(block_number));
 
     let mut trace_fetch = Duration::ZERO;
@@ -2082,6 +2085,8 @@ pub async fn call_to_frame_tree_with_evmsketch(
     let parse = started.elapsed();
     tracing::Span::current().record("frame_count", tree.frames.len());
     for frame in &mut tree.frames {
+        // Code the authorizations set isn't the block's: those reads stay unpinned.
+        drop_code_reads_of(&mut frame.updates, &authorities);
         // A read pinned by its code is never run at settlement: its gas leaves the call gas.
         let pinned_gas = resolve_code_hashes(&provider, block, &mut frame.updates).await?;
         tree.call_gas_total = tree.call_gas_total.saturating_sub(pinned_gas);
