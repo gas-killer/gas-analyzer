@@ -664,8 +664,9 @@ pub async fn compute_state_updates_from_tx<P: Provider + DebugApi>(
     if struct_logs_len > 0 {
         let mut extract = compute_state_updates(trace, origin)?;
         // A mined transaction ran after the ones before it in its block, a state no block tag
-        // names: its stateless reads are checked by running them, not pinned by code.
-        gas_analyzer_core::observe::unpin_stateless_reads(&mut extract.state_updates)?;
+        // names: its code reads are left unpinned (stateless reads checked by running them,
+        // code sizes dropped), since code fetched at a block boundary may not be what ran.
+        gas_analyzer_core::observe::drop_unresolved_code_sizes(&mut extract.state_updates)?;
         return Ok(extract);
     }
 

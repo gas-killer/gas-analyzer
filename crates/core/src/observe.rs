@@ -440,7 +440,11 @@ impl PendingRead {
 /// A stateless read's code markers go with its `STATICCALL_CHECK`: dropped with a repeated one,
 /// kept with any other, since they don't pin anything until resolved. Run again once they are
 /// (as [`resolve_code_sizes`] does), a code hash pinned twice is checked once.
-pub(crate) fn dedupe_checks(updates: &mut Vec<StateUpdate>) {
+///
+/// Returns the gas of the stateless reads dropped as repeats: settlement runs each kept twin
+/// once, so a caller sizing what a program runs from the trace's calls counts these runs once
+/// too many.
+pub(crate) fn dedupe_checks(updates: &mut Vec<StateUpdate>) -> u64 {
     // Whether each `STATICCALL_CHECK` is a stateless read's, which its code may pin instead. A
     // read repeats another only if both are, or neither: the same call can run pure code once
     // and read storage the next time (a callee branching on its gas), and the stateless one's
@@ -458,6 +462,7 @@ pub(crate) fn dedupe_checks(updates: &mut Vec<StateUpdate>) {
     // The kept twin of the last `STATICCALL_CHECK`, if that one was dropped: its markers go
     // too, the first's gas onto the twin's, since pinning the twin by code spares both runs.
     let mut dropped_into: Option<Option<usize>> = None;
+    let mut dropped_gas = 0u64;
     for (i, update) in std::mem::take(updates).into_iter().enumerate() {
         if is_code_marker(&update) {
             match dropped_into {
@@ -469,6 +474,7 @@ pub(crate) fn dedupe_checks(updates: &mut Vec<StateUpdate>) {
                         let gas = read_gas(&update);
                         let kept = read_gas(&out[twin + 1]);
                         charge_stateless_read(&mut out, twin, kept.saturating_add(gas));
+                        dropped_gas = dropped_gas.saturating_add(gas);
                     }
                     // Only the first marker carries gas.
                     dropped_into = Some(None);
@@ -516,6 +522,7 @@ pub(crate) fn dedupe_checks(updates: &mut Vec<StateUpdate>) {
         out.push(update);
     }
     *updates = out;
+    dropped_gas
 }
 
 fn same_check(a: &StateUpdate, b: &StateUpdate) -> bool {

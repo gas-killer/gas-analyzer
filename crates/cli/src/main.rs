@@ -45,6 +45,22 @@ fn print_failed_call_trace(
     }
 }
 
+/// When a replay reverts and the program left out a `TSTORE`, say it may be why: a program has
+/// no op for transient storage, so a callback guard that reads back what the root stored
+/// (Morpho's `onMorphoFlashLoan`, Bundler3's `initiator()`) sees 0 at replay and reverts (#214).
+#[cfg(feature = "evmsketch")]
+fn print_transient_storage_hint(skipped_opcodes: &std::collections::HashSet<String>) {
+    if skipped_opcodes.contains("TSTORE") {
+        println!(
+            "   {}: the program's scope writes transient storage (TSTORE), which a program \
+             can't express. If a callback reads it back during the replay (a callback guard, \
+             say), it sees 0 and reverts (gas-analyzer#214). A TSTORE that is cleared before \
+             any call, such as a reentrancy lock, is harmless.",
+            "Possible cause".yellow()
+        );
+    }
+}
+
 enum Commands {
     Transaction(String),
     Request(String),
@@ -352,9 +368,9 @@ async fn execute_command(cli_args: CliArgs) -> Result<()> {
                     skipped_opcodes,
                     ..
                 } = compute_state_updates(trace, Some(to))?;
-                // A mined transaction's code can't be fetched as it ran: check every stateless
-                // read by running it, as the report below does.
-                gas_analyzer_core::observe::unpin_stateless_reads(&mut state_updates)?;
+                // A mined transaction's code can't be fetched as it ran: leave its code reads
+                // unpinned, as the report below does.
+                gas_analyzer_core::observe::drop_unresolved_code_sizes(&mut state_updates)?;
 
                 // Print state updates
                 println!("\n{}", "=== State Updates ===".green().bold());
@@ -586,6 +602,7 @@ async fn execute_command(cli_args: CliArgs) -> Result<()> {
                                         ctx.index,
                                         ctx.target,
                                     );
+                                    print_transient_storage_hint(&extract.skipped_opcodes);
                                     if cli_args.debug {
                                         if !ctx.revertData.is_empty() {
                                             println!(
@@ -898,7 +915,7 @@ mod what_if {
     use colored::Colorize;
     use gas_analyzer_core::SignatureType;
     use gas_analyzer_core::nested::{
-        FrameProgram, NESTING_COST_MODEL_V1, compute_frame_tree_hypothetical, unnested_owned,
+        FrameTreeExtract, NESTING_COST_MODEL_V1, compute_frame_tree_hypothetical, unnested_owned,
     };
     use gas_analyzer_evmsketch::{GasKillerEvmSketchDefault, OriginalTx};
     use std::collections::BTreeSet;
@@ -958,16 +975,18 @@ mod what_if {
                 })?;
         // Replayed once: both trees, and a traced re-run of a failed one, start from this state.
         let mid_block = gk.mid_block_state(&preceding, original)?;
-        let estimate = |frames: &[FrameProgram]| {
+        let estimate = |tree: &FrameTreeExtract| {
+            let frames = tree.frames.as_slice();
             mid_block
                 .estimate_frame_tree_gas(frames, sender, &cost)
                 .inspect_err(|e| {
-                    if !debug {
-                        return;
-                    }
                     let Some(ctx) = gas_analyzer_evmsketch::reverting_context(e) else {
                         return;
                     };
+                    super::print_transient_storage_hint(&tree.skipped_opcodes);
+                    if !debug {
+                        return;
+                    }
                     println!(
                         "{}: CALL #{} to {} reverted",
                         "RevertingContext".red(),
@@ -980,8 +999,8 @@ mod what_if {
                     super::print_failed_call_trace(arena, &ctx);
                 })
         };
-        let flat_gas = estimate(&flat.frames)?;
-        let nested_gas = estimate(&nested.frames)?;
+        let flat_gas = estimate(&flat)?;
+        let nested_gas = estimate(&nested)?;
 
         println!("\n{}", "=== Nested Settlement What-If ===".blue().bold());
         println!("Transaction: {tx_hash}");
