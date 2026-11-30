@@ -480,11 +480,14 @@ fn follow(logs: &[StructLog]) -> Result<HashSet<usize>, String> {
                 sink(&t_to.union(&t_len));
                 frame.memory.set(to, len, &t_from);
             }
+            // Another account's code, which settlement may see changed: the copied bytes carry
+            // the read, so using them pins the account's code.
             "EXTCODECOPY" => {
                 let (to, len) = (w(1)?, w(3)?);
                 let [t_account, t_to, t_from, t_len] = frame.pops()?;
                 sink(&t_to.union(&t_len));
-                frame.memory.set(to, len, &t_account.union(&t_from));
+                let copied = t_account.union(&t_from).union(&Taint::of(step));
+                frame.memory.set(to, len, &copied);
             }
             "KECCAK256" | "SHA3" => {
                 let (offset, len) = (w(0)?, w(1)?);
@@ -676,6 +679,40 @@ pub(crate) mod tests {
             ]),
             vec![1]
         );
+    }
+
+    /// `EXTCODECOPY(0x1234, 0, 0, 32)`, pushed then run at step 4.
+    const CODE_COPY: [(u64, &str, &[u64]); 5] = [
+        (1, "PUSH1", &[]),
+        (1, "PUSH1", &[32]),
+        (1, "PUSH1", &[0, 32]),
+        (1, "PUSH2", &[0, 0, 32]),
+        (1, "EXTCODECOPY", &[0x1234, 0, 0, 32]),
+    ];
+
+    #[test]
+    fn a_stored_code_copy_is_used() {
+        let mut steps = CODE_COPY.to_vec();
+        steps.extend([
+            (1, "PUSH1", &[][..]),
+            (1, "MLOAD", &[0]),
+            (1, "PUSH1", &[9]),
+            (1, "SSTORE", &[1, 9]),
+            (1, "STOP", &[]),
+        ]);
+        assert_eq!(used(&steps), vec![4]);
+    }
+
+    #[test]
+    fn an_unread_code_copy_is_unused() {
+        let mut steps = CODE_COPY.to_vec();
+        steps.extend([
+            (1, "PUSH1", &[][..]),
+            (1, "PUSH1", &[9]),
+            (1, "SSTORE", &[1, 9]),
+            (1, "STOP", &[]),
+        ]);
+        assert_eq!(used(&steps), Vec::<usize>::new());
     }
 
     #[test]
@@ -954,6 +991,32 @@ pub(crate) mod tests {
                 (1, "STOP", &[]),
             ]) {
                 assert_eq!(checks(&updates), 0, "{updates:?}");
+            }
+        }
+
+        /// SSTORE(1, MLOAD(0)) after EXTCODECOPY(0x1234, 0, 0, 32): both walks pin the copied
+        /// account's code where the copy happened, before the write that uses it.
+        #[test]
+        fn a_used_code_copy_is_checked_where_it_happened() {
+            let account = Address::from_word(U256::from(0x1234).into());
+            let mut steps = super::CODE_COPY.to_vec();
+            steps.extend([
+                (1, "PUSH1", &[][..]),
+                (1, "MLOAD", &[0]),
+                (1, "PUSH1", &[9]),
+                (1, "SSTORE", &[1, 9]),
+                (1, "STOP", &[]),
+            ]);
+            for updates in both(&steps) {
+                assert!(
+                    matches!(updates.as_slice(), [StateUpdate::CodehashCheck(c), StateUpdate::Store(_)]
+                        if c.account == account),
+                    "{updates:?}"
+                );
+                assert_eq!(
+                    crate::observe::unresolved_code_accounts(&updates),
+                    vec![account]
+                );
             }
         }
 

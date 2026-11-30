@@ -366,7 +366,7 @@ pub fn compute_state_updates(trace: DefaultFrame, origin: Option<Address>) -> Re
         exits.step(&struct_log)?;
         if let Some((read_depth, read)) = pending_read.take()
             && depth == read_depth
-            && let Some(check) = stack_top(&struct_log, 0).and_then(|result| read.check(result))
+            && let Some(check) = read.check_from(&struct_log)
         {
             state_updates.push(check);
         }
@@ -451,7 +451,12 @@ pub fn compute_state_updates(trace: DefaultFrame, origin: Option<Address>) -> Re
         // Reads an emitting frame makes and its effects depend on, pinned where they happen.
         if matches!(
             op.as_str(),
-            "STATICCALL" | "BALANCE" | "SELFBALANCE" | "EXTCODEHASH" | "EXTCODESIZE"
+            "STATICCALL"
+                | "BALANCE"
+                | "SELFBALANCE"
+                | "EXTCODEHASH"
+                | "EXTCODESIZE"
+                | "EXTCODECOPY"
         ) && depth == target_depth
             && call_stack.is_empty()
             && struct_log.error.is_none()

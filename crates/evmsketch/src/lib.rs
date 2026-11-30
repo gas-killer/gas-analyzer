@@ -4240,6 +4240,85 @@ mod tests {
             }
         }
 
+        /// A consumer that stores a word of another contract's code: the walk pins that code
+        /// where the copy happened, the pin holds on the state the trace ran on, and settlement
+        /// fails it with `ObservationMismatch` once the code changes (#269).
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "spawns a local anvil; requires foundry on PATH"]
+        async fn a_code_copy_pin_fails_once_the_code_changes() {
+            let anvil = spawn_as_sepolia().await;
+            let provider = anvil.provider();
+            let consumer = address!("0x0000000000000000000000000000000000001013");
+            let data = address!("0x0000000000000000000000000000000000001014");
+            let mine = || async {
+                let _: serde_json::Value = provider
+                    .raw_request("evm_mine".into(), ())
+                    .await
+                    .expect("evm_mine");
+            };
+            let code = hex_code("aabbccdd 00112233");
+            set_code(&provider, data, code.clone()).await;
+            // EXTCODECOPY(data, 0, 0, 32); SSTORE(1, MLOAD(0)); STOP
+            set_code(
+                &provider,
+                consumer,
+                hex_code(&format!(
+                    "6020 6000 6000 73{} 3c 6000 51 6001 55 00",
+                    addr_hex(data)
+                )),
+            )
+            .await;
+            mine().await;
+            let block = provider.get_block_number().await.expect("block number");
+
+            let trace = get_trace_from_call(&provider, call_request(consumer), block.into())
+                .await
+                .expect("trace");
+            let (mut updates, _, _) =
+                gas_analyzer_core::compute_state_updates_canonical(trace, consumer)
+                    .expect("canonical walk");
+            gas_analyzer_rpc::resolve_code_hashes(&provider, block.into(), &mut updates)
+                .await
+                .expect("the copied code resolves");
+            assert!(
+                matches!(updates.as_slice(), [StateUpdate::CodehashCheck(c), StateUpdate::Store(_)]
+                    if c.account == data && c.codehash == alloy::primitives::keccak256(&code)),
+                "{updates:?}"
+            );
+
+            let caller = call_request(consumer).from.expect("a caller");
+            let cache = EvmSketchExecutorCache::new(4);
+            let estimate = |block: u64| {
+                let (cache, updates, url) = (&cache, &updates, &anvil.url);
+                async move {
+                    cache
+                        .get_or_build(url, block)
+                        .await
+                        .expect("executor")
+                        .estimate_state_changes_gas_with_hints_timed(
+                            consumer,
+                            caller,
+                            updates,
+                            &HashMap::new(),
+                            U256::ZERO,
+                        )
+                        .await
+                }
+            };
+            estimate(block)
+                .await
+                .expect("the pin holds where the trace ran");
+
+            set_code(&provider, data, hex_code("aabbccdd 00112234")).await;
+            mine().await;
+            let moved = provider.get_block_number().await.expect("block number");
+            let err = estimate(moved).await.expect_err("the code moved");
+            let mismatch = gas_analyzer_estimator::observation_mismatch(&err)
+                .unwrap_or_else(|| panic!("an ObservationMismatch: {err:#}"));
+            assert_eq!(mismatch.index, U256::ZERO);
+            assert_eq!(mismatch.expected, alloy::primitives::keccak256(&code));
+        }
+
         /// The gas estimate must replay the payload with the call's `msg.value`. A consumer that
         /// checks the ETH a call brought in (a deposit that must stay backed) otherwise reverts in
         /// the estimate — an analysis failure for a call that settles fine when sent with its value.

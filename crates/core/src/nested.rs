@@ -818,7 +818,7 @@ fn split_frame_tree(
         exits.step(&struct_log)?;
         if let Some((read_depth, read)) = pending_read.take()
             && depth == read_depth
-            && let Some(check) = stack_top(&struct_log, 0).and_then(|result| read.check(result))
+            && let Some(check) = read.check_from(&struct_log)
         {
             frames
                 .last_mut()
@@ -2249,6 +2249,39 @@ mod tests {
         );
         assert!(
             matches!(&updates[3], StateUpdate::CodehashCheck(c) if c.account == B && c.codehash.is_zero())
+        );
+    }
+
+    /// A code copy is pinned by the copied account's code, checked against the bytes the trace
+    /// copied once that code is fetched (#269).
+    #[test]
+    fn a_code_copy_is_checked() {
+        let mut next = result(1, U256::ZERO);
+        next.memory = Some(vec![format!("0a0b0c{}", "00".repeat(29))]);
+        let tree = split(
+            vec![
+                log(
+                    "EXTCODECOPY",
+                    1,
+                    1_000_000,
+                    &[word(C), U256::ZERO, U256::from(1), U256::from(3)],
+                    0,
+                ),
+                next,
+            ],
+            &[],
+        );
+        let mut updates = tree.frames[0].updates.clone();
+        assert_eq!(crate::observe::unresolved_code_accounts(&updates), vec![C]);
+        let wrong = HashMap::from([(C, Bytes::from_static(&[0xff, 0x0a, 0x0b, 0xff]))]);
+        assert!(crate::observe::resolve_code_sizes(&mut updates.clone(), &wrong).is_err());
+        let code = Bytes::from_static(&[0xff, 0x0a, 0x0b, 0x0c]);
+        crate::observe::resolve_code_sizes(&mut updates, &HashMap::from([(C, code.clone())]))
+            .unwrap();
+        assert!(
+            matches!(updates.as_slice(), [StateUpdate::CodehashCheck(c)]
+                if c.account == C && c.codehash == keccak256(&code)),
+            "{updates:?}"
         );
     }
 

@@ -149,8 +149,8 @@ where
 }
 
 /// Why a call needs the struct-log encoder because of what its target-depth context read: the
-/// `BALANCE`, `SELFBALANCE`, `EXTCODEHASH` or `EXTCODESIZE` it ran, which the prestate and call
-/// tracers can't show. `None` if it read none.
+/// `BALANCE`, `SELFBALANCE`, `EXTCODEHASH`, `EXTCODESIZE` or `EXTCODECOPY` it ran, which the
+/// prestate and call tracers can't show. `None` if it read none.
 ///
 /// Runs [`OBSERVATION_TRACER`] on the node, so the response stays a few bytes however many steps
 /// the call takes. An endpoint that won't run a custom tracer gets a struct-log trace instead,
@@ -762,6 +762,7 @@ pub fn sets_code(tx: &alloy::rpc::types::TransactionRequest) -> bool {
 /// fetching the code at `block` (see [`gas_analyzer_core::observe::resolve_code_sizes`]):
 ///
 /// - an account read by `EXTCODESIZE`, whose code is checked against the size the trace saw;
+/// - an account read by `EXTCODECOPY`, whose code is checked against the bytes the trace copied;
 /// - an account whose code a stateless `STATICCALL` ran, so the read is pinned by code hash
 ///   rather than run again at settlement. A read that ran an account with no code at `block`
 ///   falls back to its `STATICCALL_CHECK`.
