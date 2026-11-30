@@ -45,6 +45,21 @@ fn print_failed_call_trace(
     }
 }
 
+/// When a replay reverts and the program left out a `TSTORE`, say so: a program has no op for
+/// transient storage, so a callback guard that reads back what the root stored (Morpho's
+/// `onMorphoFlashLoan`, Bundler3's `initiator()`) sees 0 at replay and reverts (#214).
+#[cfg(feature = "evmsketch")]
+fn print_transient_storage_hint(skipped_opcodes: &std::collections::HashSet<String>) {
+    if skipped_opcodes.contains("TSTORE") {
+        println!(
+            "   {}: the program's scope writes transient storage (TSTORE), which a program \
+             can't express. A callback that reads it back during the replay sees 0, so this \
+             transaction can't be settled as a program (gas-analyzer#214).",
+            "Likely cause".yellow()
+        );
+    }
+}
+
 enum Commands {
     Transaction(String),
     Request(String),
@@ -586,6 +601,7 @@ async fn execute_command(cli_args: CliArgs) -> Result<()> {
                                         ctx.index,
                                         ctx.target,
                                     );
+                                    print_transient_storage_hint(&extract.skipped_opcodes);
                                     if cli_args.debug {
                                         if !ctx.revertData.is_empty() {
                                             println!(
@@ -898,7 +914,7 @@ mod what_if {
     use colored::Colorize;
     use gas_analyzer_core::SignatureType;
     use gas_analyzer_core::nested::{
-        FrameProgram, NESTING_COST_MODEL_V1, compute_frame_tree_hypothetical, unnested_owned,
+        FrameTreeExtract, NESTING_COST_MODEL_V1, compute_frame_tree_hypothetical, unnested_owned,
     };
     use gas_analyzer_evmsketch::{GasKillerEvmSketchDefault, OriginalTx};
     use std::collections::BTreeSet;
@@ -958,16 +974,18 @@ mod what_if {
                 })?;
         // Replayed once: both trees, and a traced re-run of a failed one, start from this state.
         let mid_block = gk.mid_block_state(&preceding, original)?;
-        let estimate = |frames: &[FrameProgram]| {
+        let estimate = |tree: &FrameTreeExtract| {
+            let frames = tree.frames.as_slice();
             mid_block
                 .estimate_frame_tree_gas(frames, sender, &cost)
                 .inspect_err(|e| {
-                    if !debug {
-                        return;
-                    }
                     let Some(ctx) = gas_analyzer_evmsketch::reverting_context(e) else {
                         return;
                     };
+                    super::print_transient_storage_hint(&tree.skipped_opcodes);
+                    if !debug {
+                        return;
+                    }
                     println!(
                         "{}: CALL #{} to {} reverted",
                         "RevertingContext".red(),
@@ -980,8 +998,8 @@ mod what_if {
                     super::print_failed_call_trace(arena, &ctx);
                 })
         };
-        let flat_gas = estimate(&flat.frames)?;
-        let nested_gas = estimate(&nested.frames)?;
+        let flat_gas = estimate(&flat)?;
+        let nested_gas = estimate(&nested)?;
 
         println!("\n{}", "=== Nested Settlement What-If ===".blue().bold());
         println!("Transaction: {tx_hash}");
