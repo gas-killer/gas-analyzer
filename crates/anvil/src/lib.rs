@@ -57,8 +57,8 @@ use gas_analyzer_core::heuristic::{
 };
 use gas_analyzer_core::{
     Opcode, RevertingContext, SignatureType, StateUpdate, TURETZKY_UPPER_GAS_LIMIT_SCHNORR,
-    TraceExtract, compute_state_updates, encode_state_updates_to_abi, encode_state_updates_to_sol,
-    unpin_stateless_reads,
+    TraceExtract, compute_state_updates, drop_unresolved_code_sizes, encode_state_updates_to_abi,
+    encode_state_updates_to_sol, unpin_stateless_reads,
 };
 use gas_analyzer_rpc::{get_tx_trace, resolve_code_hashes, sets_code};
 
@@ -724,7 +724,7 @@ pub async fn gaskiller_reporter(
         ..
     } = compute_state_updates(trace, receipt.to)?;
     // A mined transaction's stateless reads are checked by running them (see
-    // `TxStateExtractor::resolve_code_hashes`).
+    // `TxStateExtractor::unpin_code_reads`).
     unpin_stateless_reads(&mut state_updates)?;
     let skipped_opcodes = skipped_opcodes_set
         .into_iter()
@@ -820,23 +820,23 @@ impl<P: Provider + DebugApi> TxStateExtractor<P> {
         Self { provider }
     }
 
-    /// Pin each code size the program read as its code's hash, at the transaction's block.
+    /// Leave the program's code reads unpinned.
     ///
     /// A mined transaction ran after the ones before it in its block, a state no block tag
     /// names: code at the block's end can differ from what ran (an EIP-7702 re-delegation later
-    /// in the block, say). So its stateless reads are checked by running them, not pinned by
-    /// code.
-    async fn resolve_code_hashes(
-        &self,
-        receipt: &TransactionReceipt,
-        updates: &mut Vec<StateUpdate>,
-    ) -> Result<()> {
-        unpin_stateless_reads(updates)?;
-        let block = receipt
-            .block_number
-            .map_or(BlockId::latest(), BlockId::number);
-        // Unpinned above, so no read is pinned by code and no call gas comes back.
-        resolve_code_hashes(&self.provider, block, updates).await?;
+    /// in the block, say). Pinned with that code, an `EXTCODESIZE` check whose size still matches
+    /// would carry the wrong hash, and the program could never settle (#276). So stateless reads
+    /// are checked by running them, and code-size checks are dropped, as on the paths that can't
+    /// fetch code.
+    fn unpin_code_reads(tx_hash: FixedBytes<32>, updates: &mut Vec<StateUpdate>) -> Result<()> {
+        let unpinned = drop_unresolved_code_sizes(updates)?;
+        if !unpinned.is_empty() {
+            tracing::debug!(
+                %tx_hash,
+                accounts = ?unpinned,
+                "code sizes left unpinned for a mined transaction"
+            );
+        }
         Ok(())
     }
 
@@ -850,8 +850,7 @@ impl<P: Provider + DebugApi> TxStateExtractor<P> {
         let trace = get_tx_trace(&self.provider, tx_hash, receipt.status()).await?;
 
         let mut state_updates = compute_state_updates(trace, receipt.to)?.state_updates;
-        self.resolve_code_hashes(&receipt, &mut state_updates)
-            .await?;
+        Self::unpin_code_reads(tx_hash, &mut state_updates)?;
 
         Ok(state_updates)
     }
@@ -879,8 +878,7 @@ impl<P: Provider + DebugApi> TxStateExtractor<P> {
 
         let trace = get_tx_trace(&self.provider, tx_hash, receipt.status()).await?;
         let mut state_updates = compute_state_updates(trace, receipt.to)?.state_updates;
-        self.resolve_code_hashes(&receipt, &mut state_updates)
-            .await?;
+        Self::unpin_code_reads(tx_hash, &mut state_updates)?;
 
         Ok(StateUpdateReport {
             tx_hash,
