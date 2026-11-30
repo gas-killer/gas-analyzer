@@ -469,6 +469,9 @@ struct ProgramState {
     /// The part of `child_call_gas` spent in stateless reads, which a program resolved against
     /// the traced state pins by code instead of running.
     stateless_read_gas: u64,
+    /// The part of `stateless_read_gas` spent in reads that repeat a kept twin, which settlement
+    /// runs once (see `dedupe_checks`).
+    deduped_read_gas: u64,
     /// Native gas of the `CALL` ops in this frame's own program.
     direct_call_gas: u64,
     /// What `native_gas` and `direct_call_gas` spent inside the callees.
@@ -775,6 +778,7 @@ fn split_frame_tree(
         effect_gas: 0,
         child_call_gas: 0,
         stateless_read_gas: 0,
+        deduped_read_gas: 0,
         direct_call_gas: 0,
         native_callee_gas: 0,
         direct_callee_gas: 0,
@@ -1178,6 +1182,7 @@ fn split_frame_tree(
                                 effect_gas: 0,
                                 child_call_gas: 0,
                                 stateless_read_gas: 0,
+                                deduped_read_gas: 0,
                                 direct_call_gas: 0,
                                 native_callee_gas: 0,
                                 direct_callee_gas: 0,
@@ -1274,8 +1279,10 @@ fn split_frame_tree(
     flush_slice(&mut frames, &programs);
     let root_frame = frames.pop().expect("root frame present");
     programs[0].updates = Some(root_frame.out);
-    for updates in programs.iter_mut().filter_map(|p| p.updates.as_mut()) {
-        dedupe_checks(updates);
+    for program in &mut programs {
+        if let Some(updates) = program.updates.as_mut() {
+            program.deduped_read_gas = dedupe_checks(updates);
+        }
     }
     programs[0].direct_call_gas = root_frame.call_gas;
     programs[0].direct_callee_gas = root_frame.callee_gas;
@@ -1396,16 +1403,15 @@ fn prune_unprofitable(programs: &mut [ProgramState], cost: &NestingCostModel, re
             .frame_overhead_gas
             .saturating_add((witness_bytes[id] as u64).saturating_mul(per_byte));
         // A pinned read isn't free: each account whose code it ran is checked instead.
-        let pinned_read_saving = if reads_pinned {
+        let reads_not_run = if reads_pinned {
             programs[id]
                 .stateless_read_gas
                 .saturating_sub(code_checks.saturating_mul(COLD_ACCOUNT_ACCESS_COST))
         } else {
-            0
+            // Checked by running them, a read and its repeat run once between them.
+            programs[id].deduped_read_gas
         };
-        let calls_run = programs[id]
-            .child_call_gas
-            .saturating_sub(pinned_read_saving);
+        let calls_run = programs[id].child_call_gas.saturating_sub(reads_not_run);
         let computation = programs[id]
             .native_gas
             .saturating_sub(programs[id].effect_gas)
@@ -2105,6 +2111,45 @@ mod tests {
         .expect("frame tree");
         assert_eq!(tree.frames.len(), 1, "{:?}", tree.frames[0].updates);
         assert_eq!(kinds(&tree.frames[0].updates), ["STORE", "CALL"]);
+    }
+
+    /// A frame that makes the same stateless read twice settles one `STATICCALL_CHECK`, so a
+    /// hypothetical tree, which runs its reads, counts that read's gas once (#283). Counted
+    /// twice, the second 300k run would cancel the first's saving and the frame would be pruned.
+    #[test]
+    fn a_repeated_read_is_run_once_when_sizing_a_frame() {
+        let read = |gas: u64| {
+            let mut read = staticcall(2, C);
+            read.gas = gas;
+            vec![
+                read,
+                log("CALLDATALOAD", 3, gas - 10_000, &[U256::ZERO], 0),
+                exit("RETURN", 3),
+                resume(2, gas - 300_000, true),
+            ]
+        };
+        let logs = [
+            vec![bump(1, 1), call(1, 1_000_000, B), bump(2, 1)],
+            read(990_000),
+            read(690_000),
+            vec![resume(1, 380_000, true)],
+        ]
+        .concat();
+        let tree = compute_frame_tree_hypothetical(
+            trace(logs),
+            ROOT,
+            &BTreeSet::from([B]),
+            &NESTING_COST_MODEL_V1,
+        )
+        .expect("frame tree");
+        assert_eq!(tree.frames.len(), 2, "{:?}", tree.frames[0].updates);
+        assert_eq!(kinds(&tree.frames[0].updates), ["STORE", "NESTED"]);
+        let checks = tree.frames[1]
+            .updates
+            .iter()
+            .filter(|u| matches!(u, StateUpdate::StaticCallCheck(_)))
+            .count();
+        assert_eq!(checks, 1, "{:?}", tree.frames[1].updates);
     }
 
     /// Two reads that ran the same code settle as one check of it, so they're priced as one.
