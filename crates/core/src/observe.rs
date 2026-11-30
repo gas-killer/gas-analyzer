@@ -3,8 +3,8 @@
 //! A program's writes were computed against external state as of the trace, but settlement runs
 //! later. v0.2.0 lets a program pin what its consumer observed: a `CALL`'s result, a `CREATE`'s
 //! address, and the reads that changed no state (`STATICCALL`, `BALANCE`, `SELFBALANCE`,
-//! `EXTCODEHASH`, `EXTCODESIZE`). Settlement re-checks each pin where it sits in the program and
-//! reverts with `ObservationMismatch` if the world moved.
+//! `EXTCODEHASH`, `EXTCODESIZE`, `EXTCODECOPY`). Settlement re-checks each pin where it sits in
+//! the program and reverts with `ObservationMismatch` if the world moved.
 //!
 //! The struct-log walks ([`crate::compute_state_updates`] and
 //! [`crate::nested::compute_frame_tree_canonical`]) record each observation an emitting frame
@@ -260,9 +260,84 @@ fn marked_size(codehash: B256) -> Option<u64> {
         .then(|| u64::from_be_bytes(codehash[24..].try_into().expect("8 bytes")))
 }
 
+/// The marker a `CODEHASH_CHECK` from `EXTCODECOPY` carries until [`resolve_code_sizes`]
+/// replaces it: the trace shows some of the code's bytes, not its hash. The 8-byte tag leaves the
+/// other 24 bytes to say what was copied, so the code fetched for it can be checked against the
+/// trace (see [`CodeCopy`]).
+const CODE_COPY_MARKER: [u8; 8] = *b"gk.xcopy";
+
+/// What an `EXTCODECOPY` copied, as its marker holds it after the tag: where in the code the copy
+/// started (4 bytes), how many bytes it copied (4) and the first 16 bytes of the copied bytes'
+/// hash. The walks only emit a copy whose bytes the trace shows; an unknown one (all zero), which
+/// [`resolve_code_sizes`] refuses to pin, is a defence against a marker built any other way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CodeCopy {
+    offset: u32,
+    len: u32,
+    fingerprint: [u8; 16],
+}
+
+impl CodeCopy {
+    const UNKNOWN: Self = Self {
+        offset: 0,
+        len: 0,
+        fingerprint: [0; 16],
+    };
+
+    /// The copy of `len` bytes of code from `offset`, which `copied` holds. An offset past
+    /// `u32::MAX` is past any code's end, so it copies the zeros an offset of `u32::MAX` does.
+    fn of(offset: U256, len: U256, copied: Option<&[u8]>) -> Self {
+        let offset = u32::try_from(offset).unwrap_or(u32::MAX);
+        match (u32::try_from(len), copied) {
+            (Ok(len), Some(copied)) if len > 0 && copied.len() == len as usize => Self {
+                offset,
+                len,
+                fingerprint: Self::fingerprint(copied),
+            },
+            _ => Self::UNKNOWN,
+        }
+    }
+
+    fn fingerprint(bytes: &[u8]) -> [u8; 16] {
+        keccak256(bytes)[..16].try_into().expect("16 bytes")
+    }
+
+    fn marker(self) -> B256 {
+        let mut word = [0u8; 32];
+        word[..8].copy_from_slice(&CODE_COPY_MARKER);
+        word[8..12].copy_from_slice(&self.offset.to_be_bytes());
+        word[12..16].copy_from_slice(&self.len.to_be_bytes());
+        word[16..].copy_from_slice(&self.fingerprint);
+        B256::from(word)
+    }
+
+    fn of_marker(codehash: B256) -> Option<Self> {
+        (codehash[..8] == CODE_COPY_MARKER).then(|| Self {
+            offset: u32::from_be_bytes(codehash[8..12].try_into().expect("4 bytes")),
+            len: u32::from_be_bytes(codehash[12..16].try_into().expect("4 bytes")),
+            fingerprint: codehash[16..].try_into().expect("16 bytes"),
+        })
+    }
+
+    /// Whether `code` gives the bytes the trace copied, zero-padded past its end as
+    /// `EXTCODECOPY` pads them. An unknown copy matches nothing.
+    fn matches(self, code: &[u8]) -> bool {
+        if self == Self::UNKNOWN {
+            return false;
+        }
+        let mut copied = vec![0u8; self.len as usize];
+        let start = (self.offset as usize).min(code.len());
+        let end = start.saturating_add(copied.len()).min(code.len());
+        copied[..end - start].copy_from_slice(&code[start..end]);
+        Self::fingerprint(&copied) == self.fingerprint
+    }
+}
+
 /// Whether `codehash` is still a marker waiting for the account's code.
 fn is_marker(codehash: B256) -> bool {
-    is_code_marker_hash(codehash) || marked_size(codehash).is_some()
+    is_code_marker_hash(codehash)
+        || marked_size(codehash).is_some()
+        || CodeCopy::of_marker(codehash).is_some()
 }
 
 /// A `CODEHASH_CHECK` marker for `account`'s code, which a stateless `STATICCALL` ran (see the
@@ -382,18 +457,92 @@ fn unpin_reads_where(
     Ok(())
 }
 
-/// A read with no frame of its own, whose result is on top of the next log's stack.
+/// The accounts the trace has deployed code to so far. Settlement replays a deployment rather
+/// than reading it from the state the trace started on, so an `EXTCODESIZE` or `EXTCODECOPY` of
+/// code deployed this way isn't pinned to code fetched from that state (which predates it): it's
+/// left unpinned. (An `EXTCODEHASH` carries its hash from the trace, so it still pins.) Like
+/// `stateless`'s, a deployment counts once its `CREATE` or `CREATE2` resumes with a nonzero
+/// address, and only while every frame around it stands: a frame that fails rolls back what it
+/// deployed.
+#[derive(Debug, Default)]
+pub(crate) struct Deployments {
+    /// What each open frame has deployed, its own and its finished callees', outermost first.
+    frames: Vec<Vec<Address>>,
+    /// The depths of the `CREATE`s and `CREATE2`s whose resume log is still to come.
+    creating: Vec<u64>,
+}
+
+impl Deployments {
+    /// Feed every struct log, in order, before the walk looks at it.
+    pub(crate) fn step(&mut self, log: &StructLog) {
+        let depth = usize::try_from(log.depth).unwrap_or(usize::MAX);
+        // Frames closed by this log: the log resuming their caller tops its stack with the
+        // call's success flag, or the created address.
+        let resumed = stack_top(log, 0).is_some_and(|top| !top.is_zero());
+        while self.frames.len() > depth {
+            let closed = self.frames.pop().expect("checked");
+            if resumed
+                && self.frames.len() == depth
+                && let Some(caller) = self.frames.last_mut()
+            {
+                caller.extend(closed);
+            }
+        }
+        while self.frames.len() < depth {
+            self.frames.push(Vec::new());
+        }
+        while let Some(&create_depth) = self.creating.last()
+            && create_depth >= log.depth
+        {
+            self.creating.pop();
+            if create_depth == log.depth
+                && let Some(address) = stack_top(log, 0).filter(|a| !a.is_zero())
+                && let Some(frame) = self.frames.last_mut()
+            {
+                frame.push(Address::from_word(address.into()));
+            }
+        }
+        if matches!(log.op.as_ref(), "CREATE" | "CREATE2") && log.error.is_none() {
+            self.creating.push(log.depth);
+        }
+    }
+
+    fn deployed(&self, account: &Address) -> bool {
+        self.frames.iter().flatten().any(|a| a == account)
+    }
+
+    /// Whether `read` sizes or copies code the trace deployed, which isn't pinned.
+    pub(crate) fn read_by(&self, read: &PendingRead) -> bool {
+        match read {
+            PendingRead::CodeSize(account) | PendingRead::CodeCopy { account, .. } => {
+                self.deployed(account)
+            }
+            PendingRead::Balance(_) | PendingRead::Codehash(_) => false,
+        }
+    }
+}
+
+/// A read with no frame of its own, whose result is on the next log: on top of its stack, or,
+/// for `EXTCODECOPY`, in its memory.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum PendingRead {
     Balance(Address),
     Codehash(Address),
     CodeSize(Address),
+    /// `EXTCODECOPY(account, to, offset, len)`: `len` bytes of `account`'s code from `offset`,
+    /// copied to memory at `to`.
+    CodeCopy {
+        account: Address,
+        to: U256,
+        offset: U256,
+        len: U256,
+    },
 }
 
 impl PendingRead {
-    /// The read a `BALANCE`, `SELFBALANCE`, `EXTCODEHASH` or `EXTCODESIZE` log makes, if the op
-    /// is one. `this` is the address the frame runs as, which `SELFBALANCE` reads; without it
-    /// that read isn't pinned.
+    /// The read a `BALANCE`, `SELFBALANCE`, `EXTCODEHASH`, `EXTCODESIZE` or `EXTCODECOPY` log
+    /// makes, if the op is one. `this` is the address the frame runs as, which `SELFBALANCE`
+    /// reads; without it that read isn't pinned.
     pub(crate) fn of(log: &StructLog, this: Option<Address>) -> Option<Self> {
         let account = || stack_top(log, 0).map(|v| Address::from_word(v.into()));
         match log.op.as_ref() {
@@ -401,7 +550,46 @@ impl PendingRead {
             "SELFBALANCE" => this.map(Self::Balance),
             "EXTCODEHASH" => account().map(Self::Codehash),
             "EXTCODESIZE" => account().map(Self::CodeSize),
+            "EXTCODECOPY" => Some(Self::CodeCopy {
+                account: account()?,
+                to: stack_top(log, 1)?,
+                offset: stack_top(log, 2)?,
+                len: stack_top(log, 3)?,
+            }),
             _ => None,
+        }
+    }
+
+    /// The check, from `next`, the log after the read's.
+    pub(crate) fn check_from(self, next: &StructLog) -> Option<StateUpdate> {
+        match self {
+            Self::CodeCopy {
+                account,
+                to,
+                offset,
+                len,
+            } => {
+                // A precompile's code can't change, and an empty copy reads nothing.
+                if is_precompile(account) || len.is_zero() {
+                    return None;
+                }
+                // Memory as the next step sees it holds what the copy wrote. Without all of it
+                // the fetched code can't be checked against the trace, so the copy is left
+                // unpinned, as before copies were pinned, rather than pinned to unchecked code.
+                let (Ok(to), Ok(len)) = (usize::try_from(to), u32::try_from(len)) else {
+                    return None;
+                };
+                let shown = next.memory.as_ref()?.len().saturating_mul(32);
+                if to.saturating_add(len as usize) > shown {
+                    return None;
+                }
+                let copied = memory_slice(next, to, len as usize);
+                let codehash = CodeCopy::of(offset, U256::from(len), Some(&copied)).marker();
+                Some(StateUpdate::CodehashCheck(
+                    IStateUpdateTypes::CodehashCheck { account, codehash },
+                ))
+            }
+            _ => self.check(stack_top(next, 0)?),
         }
     }
 
@@ -429,6 +617,7 @@ impl PendingRead {
                 StateUpdate::CodehashCheck(IStateUpdateTypes::CodehashCheck { account, codehash })
             }
             Self::Codehash(_) | Self::CodeSize(_) => return None,
+            Self::CodeCopy { .. } => return None,
         })
     }
 }
@@ -541,19 +730,39 @@ fn same_check(a: &StateUpdate, b: &StateUpdate) -> bool {
 }
 
 /// `updates` for a caller that can't fetch code: every stateless read falls back to its
-/// `STATICCALL_CHECK` (see [`unpin_stateless_reads`]), and the `EXTCODESIZE` checks still waiting
-/// for a code hash are dropped, since a program carrying one could never settle. Returns the
-/// accounts whose code size is left unpinned.
+/// `STATICCALL_CHECK` (see [`unpin_stateless_reads`]), and the `EXTCODESIZE` and `EXTCODECOPY`
+/// checks still waiting for a code hash are dropped, since a program carrying one could never
+/// settle. Returns the accounts whose code is left unpinned.
 pub fn drop_unresolved_code_sizes(updates: &mut Vec<StateUpdate>) -> Result<Vec<Address>> {
     unpin_stateless_reads(updates)?;
-    let unresolved = unresolved_code_sizes(updates)
-        .into_iter()
-        .map(|(account, _)| account)
-        .collect();
+    let unresolved = unresolved_code_accounts(updates);
     updates.retain(
         |update| !matches!(update, StateUpdate::CodehashCheck(check) if is_marker(check.codehash)),
     );
     Ok(unresolved)
+}
+
+/// Drop the `EXTCODESIZE` and `EXTCODECOPY` checks still waiting for the code of an account in
+/// `accounts`, for a caller whose fetched code isn't what those accounts ran with: the
+/// authorities of a call's EIP-7702 authorizations, whose code the call sets before it runs.
+/// Pinned with code fetched from before, such a check could never hold, or, where a copy only saw
+/// the designator's prefix, would pin the old delegation. Returns the accounts left unpinned.
+pub fn drop_code_reads_of(updates: &mut Vec<StateUpdate>, accounts: &[Address]) -> Vec<Address> {
+    let mut dropped = Vec::new();
+    updates.retain(|update| match update {
+        StateUpdate::CodehashCheck(check)
+            if accounts.contains(&check.account)
+                && (marked_size(check.codehash).is_some()
+                    || CodeCopy::of_marker(check.codehash).is_some()) =>
+        {
+            dropped.push(check.account);
+            false
+        }
+        _ => true,
+    });
+    dropped.sort();
+    dropped.dedup();
+    dropped
 }
 
 /// The accounts whose code hash `updates` still need, each with the code size the trace saw:
@@ -575,8 +784,8 @@ pub fn unresolved_code_sizes(updates: &[StateUpdate]) -> Vec<(Address, u64)> {
 }
 
 /// Every account whose code [`resolve_code_sizes`] can use, sorted: those read by `EXTCODESIZE`
-/// with a nonzero size, which it needs, and those whose code a stateless `STATICCALL` ran, which
-/// pin the read if all of its accounts' code is there.
+/// with a nonzero size or by `EXTCODECOPY`, which it needs, and those whose code a stateless
+/// `STATICCALL` ran, which pin the read if all of its accounts' code is there.
 pub fn unresolved_code_accounts(updates: &[StateUpdate]) -> Vec<Address> {
     let mut out: Vec<Address> = updates
         .iter()
@@ -606,8 +815,10 @@ fn pins_code(code: &Bytes) -> bool {
 /// [`unpin_stateless_reads`]).
 ///
 /// Fails if an `EXTCODESIZE` read's account has no code in `code`, or not of the size the trace
-/// saw (code deployed earlier in the same transaction, say), since the program would then pin
-/// the wrong code.
+/// saw, since the program would then pin the wrong code. Likewise for an `EXTCODECOPY` read
+/// whose account's code isn't in `code`, doesn't give the bytes the trace copied, or whose copied
+/// bytes the trace doesn't show; an account with no code is pinned as empty. (The walks don't pin
+/// a size or copy of code the trace deployed: see [`Deployments`].)
 ///
 /// Returns the gas the pinned reads cost in the trace: the walks counted it in the program's
 /// call gas as settlement running them again, which it no longer does.
@@ -646,6 +857,31 @@ pub fn resolve_code_sizes(
                 );
             };
             check.codehash = keccak256(bytes);
+            continue;
+        }
+        if let Some(copy) = CodeCopy::of_marker(check.codehash) {
+            let Some(bytes) = code.get(&check.account) else {
+                bail!("no code fetched for {}, read by EXTCODECOPY", check.account);
+            };
+            if copy == CodeCopy::UNKNOWN {
+                bail!(
+                    "the trace doesn't show what EXTCODECOPY copied from {}, so its code can't \
+                     be checked against it",
+                    check.account
+                );
+            }
+            if !copy.matches(bytes) {
+                bail!(
+                    "{}'s code at the traced block isn't what the trace copied from it",
+                    check.account
+                );
+            }
+            // No code hashes to zero for the SDK, as an empty `EXTCODESIZE` pins.
+            check.codehash = if bytes.is_empty() {
+                B256::ZERO
+            } else {
+                keccak256(bytes)
+            };
             continue;
         }
         let Some(size) = marked_size(check.codehash) else {
@@ -1116,5 +1352,161 @@ mod tests {
             matches!(updates.as_slice(), [StateUpdate::StaticCallCheck(_)]),
             "{updates:?}"
         );
+    }
+
+    /// `EXTCODECOPY(account, 0, offset, len)` and the log after it, whose memory starts with
+    /// `copied`.
+    fn code_copy(account: Address, offset: u64, copied: &[u8]) -> (PendingRead, StructLog) {
+        let copy = log(
+            "EXTCODECOPY",
+            1,
+            [copied.len() as u64, offset, 0]
+                .into_iter()
+                .map(U256::from)
+                .chain([U256::from_be_slice(account.as_slice())])
+                .collect(),
+            vec![],
+        );
+        let mut word = copied.to_vec();
+        word.resize(32, 0);
+        let next = log("JUMPDEST", 1, vec![], vec![&hex::encode(word)]);
+        (PendingRead::of(&copy, None).expect("a read"), next)
+    }
+
+    #[test]
+    fn a_code_copy_pins_the_code_it_copied_from() {
+        let account = address!("0x00000000000000000000000000000000000c0de0");
+        let (read, next) = code_copy(account, 2, &[3, 4, 5]);
+        let mut updates = vec![read.check_from(&next).expect("a check")];
+        assert_eq!(unresolved_code_accounts(&updates), vec![account]);
+
+        // Code that doesn't give the copied bytes (deployed later in the trace, say) fails.
+        let wrong = HashMap::from([(account, Bytes::from_static(&[1, 2, 3, 4, 9]))]);
+        assert!(resolve_code_sizes(&mut updates.clone(), &wrong).is_err());
+        assert!(resolve_code_sizes(&mut updates.clone(), &HashMap::new()).is_err());
+
+        let code = Bytes::from_static(&[1, 2, 3, 4, 5, 6]);
+        resolve_code_sizes(&mut updates, &HashMap::from([(account, code.clone())])).unwrap();
+        assert!(
+            matches!(updates.as_slice(), [StateUpdate::CodehashCheck(c)]
+                if c.account == account && c.codehash == keccak256(&code)),
+            "{updates:?}"
+        );
+    }
+
+    /// `EXTCODECOPY` zero-pads past the code's end, and an account with no code is pinned empty.
+    #[test]
+    fn a_code_copy_past_the_end_reads_zeros() {
+        let account = address!("0x00000000000000000000000000000000000c0de0");
+        let (read, next) = code_copy(account, 4, &[5, 6, 0, 0]);
+        let mut updates = vec![read.check_from(&next).unwrap()];
+        let code = Bytes::from_static(&[1, 2, 3, 4, 5, 6]);
+        resolve_code_sizes(&mut updates, &HashMap::from([(account, code.clone())])).unwrap();
+        assert!(
+            matches!(&updates[0], StateUpdate::CodehashCheck(c) if c.codehash == keccak256(&code))
+        );
+
+        let (read, next) = code_copy(account, 0, &[0, 0]);
+        let mut updates = vec![read.check_from(&next).unwrap()];
+        resolve_code_sizes(&mut updates, &HashMap::from([(account, Bytes::new())])).unwrap();
+        assert!(matches!(&updates[0], StateUpdate::CodehashCheck(c) if c.codehash.is_zero()));
+    }
+
+    /// A copy the trace's memory doesn't show, in part or at all, can't be checked against the
+    /// code fetched for it, so it's left unpinned rather than pinned to unchecked code; and a
+    /// marker that doesn't say what was copied is refused.
+    #[test]
+    fn a_code_copy_the_memory_doesnt_show_is_left_unpinned() {
+        let account = address!("0x00000000000000000000000000000000000c0de0");
+        let (read, mut next) = code_copy(account, 0, &[1]);
+        next.memory = None;
+        assert!(read.check_from(&next).is_none());
+
+        // 33 bytes from 0, but the memory holds one word.
+        let (_, next) = code_copy(account, 0, &[1]);
+        let long = PendingRead::CodeCopy {
+            account,
+            to: U256::ZERO,
+            offset: U256::ZERO,
+            len: U256::from(33),
+        };
+        assert!(long.check_from(&next).is_none());
+
+        let mut updates = vec![StateUpdate::CodehashCheck(
+            IStateUpdateTypes::CodehashCheck {
+                account,
+                codehash: CodeCopy::UNKNOWN.marker(),
+            },
+        )];
+        let code = Bytes::from_static(&[9, 9]);
+        assert!(resolve_code_sizes(&mut updates, &HashMap::from([(account, code)])).is_err());
+    }
+
+    #[test]
+    fn drop_code_reads_of_leaves_other_accounts_pinned() {
+        let authority = address!("0x00000000000000000000000000000000000c0de0");
+        let other = address!("0x00000000000000000000000000000000000c0de1");
+        let (copy, next) = code_copy(authority, 0, &[1]);
+        let mut updates = vec![
+            copy.check_from(&next).unwrap(),
+            PendingRead::CodeSize(authority)
+                .check(U256::from(23))
+                .unwrap(),
+            PendingRead::CodeSize(other).check(U256::from(3)).unwrap(),
+            PendingRead::Codehash(authority)
+                .check(U256::from(7))
+                .unwrap(),
+        ];
+        assert_eq!(
+            drop_code_reads_of(&mut updates, &[authority]),
+            vec![authority]
+        );
+        // The other account's size still waits for its code; the authority's EXTCODEHASH
+        // carries the trace's own hash, so it stays.
+        assert_eq!(unresolved_code_accounts(&updates), vec![other]);
+        assert_eq!(updates.len(), 2, "{updates:?}");
+    }
+
+    /// An empty copy reads nothing, so it pins nothing, even where every read is pinned.
+    #[test]
+    fn an_empty_code_copy_pins_nothing() {
+        let account = address!("0x00000000000000000000000000000000000c0de0");
+        let (read, next) = code_copy(account, 0, &[]);
+        assert!(read.check_from(&next).is_none());
+    }
+
+    /// A copy far past the code's end reads zeros, whatever the code.
+    #[test]
+    fn a_code_copy_past_u32_reads_zeros() {
+        let account = address!("0x00000000000000000000000000000000000c0de0");
+        let copy = CodeCopy::of(U256::MAX, U256::from(2), Some(&[0, 0]));
+        assert!(copy.matches(&[1, 2, 3]));
+        assert!(!CodeCopy::of(U256::MAX, U256::from(2), Some(&[0, 1])).matches(&[1, 2, 3]));
+        let check = StateUpdate::CodehashCheck(IStateUpdateTypes::CodehashCheck {
+            account,
+            codehash: copy.marker(),
+        });
+        assert_eq!(unresolved_code_accounts(&[check]), vec![account]);
+    }
+
+    #[test]
+    fn code_copies_are_dropped_where_code_cant_be_fetched() {
+        let account = address!("0x00000000000000000000000000000000000c0de0");
+        let (read, next) = code_copy(account, 0, &[1]);
+        let mut updates = vec![read.check_from(&next).unwrap(), store()];
+        assert_eq!(
+            drop_unresolved_code_sizes(&mut updates).unwrap(),
+            vec![account]
+        );
+        assert!(
+            matches!(updates.as_slice(), [StateUpdate::Store(_)]),
+            "{updates:?}"
+        );
+    }
+
+    #[test]
+    fn a_precompiles_code_copy_pins_nothing() {
+        let (read, next) = code_copy(Address::with_last_byte(4), 0, &[1]);
+        assert!(read.check_from(&next).is_none());
     }
 }

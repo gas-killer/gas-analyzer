@@ -149,8 +149,8 @@ where
 }
 
 /// Why a call needs the struct-log encoder because of what its target-depth context read: the
-/// `BALANCE`, `SELFBALANCE`, `EXTCODEHASH` or `EXTCODESIZE` it ran, which the prestate and call
-/// tracers can't show. `None` if it read none.
+/// `BALANCE`, `SELFBALANCE`, `EXTCODEHASH`, `EXTCODESIZE` or `EXTCODECOPY` it ran, which the
+/// prestate and call tracers can't show. `None` if it read none.
 ///
 /// Runs [`OBSERVATION_TRACER`] on the node, so the response stays a few bytes however many steps
 /// the call takes. An endpoint that won't run a custom tracer gets a struct-log trace instead,
@@ -758,10 +758,27 @@ pub fn sets_code(tx: &alloy::rpc::types::TransactionRequest) -> bool {
         .is_some_and(|list| !list.is_empty())
 }
 
+/// The accounts whose code `tx`'s EIP-7702 authorizations may set before the call runs: each
+/// authorization's recovered authority, sorted. One whose signature doesn't recover sets nothing.
+/// Code fetched at a block isn't what such an account ran with, so its code reads aren't pinned
+/// to it (see [`gas_analyzer_core::observe::drop_code_reads_of`]).
+pub fn authorities(tx: &alloy::rpc::types::TransactionRequest) -> Vec<Address> {
+    let mut out: Vec<Address> = tx
+        .authorization_list
+        .iter()
+        .flatten()
+        .filter_map(|auth| auth.recover_authority().ok())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// Fill in the code hash of every account whose code a program pins but the trace doesn't show,
 /// fetching the code at `block` (see [`gas_analyzer_core::observe::resolve_code_sizes`]):
 ///
 /// - an account read by `EXTCODESIZE`, whose code is checked against the size the trace saw;
+/// - an account read by `EXTCODECOPY`, whose code is checked against the bytes the trace copied;
 /// - an account whose code a stateless `STATICCALL` ran, so the read is pinned by code hash
 ///   rather than run again at settlement. A read that ran an account with no code at `block`
 ///   falls back to its `STATICCALL_CHECK`.

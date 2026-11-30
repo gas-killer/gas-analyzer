@@ -128,7 +128,7 @@ fn scan_target_depth(frame: &CallFrame) -> Option<String> {
 /// made none (a read of a precompile pins nothing).
 ///
 /// `frame` is the call's `callTracer` frame. The reads the call frame can't show (`BALANCE`,
-/// `SELFBALANCE`, `EXTCODEHASH`, `EXTCODESIZE`) are found by replaying the call in revm, which
+/// `SELFBALANCE`, `EXTCODEHASH`, `EXTCODESIZE`, `EXTCODECOPY`) are found by replaying the call in revm, which
 /// evmsketch does first, or else with [`OBSERVATION_TRACER`], or, where an endpoint won't run it,
 /// [`opcode_observation`].
 pub fn static_observation(frame: &CallFrame) -> Option<String> {
@@ -137,7 +137,7 @@ pub fn static_observation(frame: &CallFrame) -> Option<String> {
 }
 
 /// A `debug_traceCall` JavaScript tracer that returns the first `BALANCE`, `SELFBALANCE`,
-/// `EXTCODEHASH` or `EXTCODESIZE` the target-depth context ran, or `null`: the scan
+/// `EXTCODEHASH`, `EXTCODESIZE` or `EXTCODECOPY` the target-depth context ran, or `null`: the scan
 /// [`opcode_observation`] makes, done on the node so the response stays a few bytes however long
 /// the call runs.
 ///
@@ -164,7 +164,7 @@ pub const OBSERVATION_TRACER: &str = r#"{
     var op = log.op.toString();
     if (op === "DELEGATECALL" || op === "CALLCODE") this.opened = [depth, true];
     else if (op === "CALL" || op === "STATICCALL" || op === "CREATE" || op === "CREATE2") this.opened = [depth, false];
-    else if (op === "BALANCE" || op === "SELFBALANCE" || op === "EXTCODEHASH" || op === "EXTCODESIZE") this.found = op;
+    else if (op === "BALANCE" || op === "SELFBALANCE" || op === "EXTCODEHASH" || op === "EXTCODESIZE" || op === "EXTCODECOPY") this.found = op;
   },
   fault: function(log, db) {},
   result: function(ctx, db) { return this.found; }
@@ -176,8 +176,8 @@ pub const OBSERVATION_SCAN_STEP_LIMIT: u64 = 500_000;
 
 /// Why a call needs the struct-log encoder, from a struct-log trace of it with stack and memory
 /// off and at most `limit` steps: its target-depth context ran a `BALANCE`, `SELFBALANCE`,
-/// `EXTCODEHASH` or `EXTCODESIZE`, or the trace stopped at `limit` before it could tell. `None` if
-/// it observed nothing. [`OBSERVATION_TRACER`] makes the same scan on the node.
+/// `EXTCODEHASH`, `EXTCODESIZE` or `EXTCODECOPY`, or the trace stopped at `limit` before it could
+/// tell. `None` if it observed nothing. [`OBSERVATION_TRACER`] makes the same scan on the node.
 pub fn opcode_observation(opcodes: &DefaultFrame, limit: u64) -> Option<String> {
     // The target-depth context, indexed by depth.
     let mut emitting = vec![false, true];
@@ -198,7 +198,7 @@ pub fn opcode_observation(opcodes: &DefaultFrame, limit: u64) -> Option<String> 
         match log.op.as_ref() {
             "DELEGATECALL" | "CALLCODE" => opened = Some((depth, true)),
             "CALL" | "STATICCALL" | "CREATE" | "CREATE2" => opened = Some((depth, false)),
-            op @ ("BALANCE" | "SELFBALANCE" | "EXTCODEHASH" | "EXTCODESIZE") => {
+            op @ ("BALANCE" | "SELFBALANCE" | "EXTCODEHASH" | "EXTCODESIZE" | "EXTCODECOPY") => {
                 return Some(format!("{op} at target depth (needs a check op)"));
             }
             _ => {}
@@ -930,6 +930,21 @@ mod observation_tests {
         assert!(opcode_observation(&ops(&[("PUSH1", 1), ("SELFBALANCE", 1)]), 100).is_some());
         let through_library = ops(&[("DELEGATECALL", 1), ("EXTCODESIZE", 2), ("STOP", 2)]);
         assert!(opcode_observation(&through_library, 100).is_some());
+    }
+
+    /// The net form can't carry the `CODEHASH_CHECK` a code copy needs (#269).
+    #[test]
+    fn a_code_copy_at_target_depth_needs_a_check() {
+        let found = opcode_observation(&ops(&[("PUSH1", 1), ("EXTCODECOPY", 1)]), 100);
+        assert!(found.is_some_and(|why| why.starts_with("EXTCODECOPY")));
+        assert!(OBSERVATION_TRACER.contains(r#"op === "EXTCODECOPY""#));
+        let inside = ops(&[
+            ("STATICCALL", 1),
+            ("EXTCODECOPY", 2),
+            ("STOP", 2),
+            ("POP", 1),
+        ]);
+        assert_eq!(opcode_observation(&inside, 100), None);
     }
 
     /// What a static callee reads replays natively; only the call itself is the program's.

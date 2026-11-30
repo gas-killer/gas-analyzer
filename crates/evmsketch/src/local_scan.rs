@@ -1,8 +1,8 @@
 //! The prestate net form's observation scan, run in-process.
 //!
 //! The net form can't carry the check ops a program pins its reads with, so a call whose
-//! target-depth context ran a `BALANCE`, `SELFBALANCE`, `EXTCODEHASH` or `EXTCODESIZE` has to go
-//! to the struct-log encoder. The node can find those with a JavaScript tracer, but that tracer
+//! target-depth context ran a `BALANCE`, `SELFBALANCE`, `EXTCODEHASH`, `EXTCODESIZE` or
+//! `EXTCODECOPY` has to go to the struct-log encoder. The node can find those with a JavaScript tracer, but that tracer
 //! runs on every step, and on a heavy call it takes longer than a signing round. Here the call is
 //! replayed in revm instead, on the state the node's default-mode `prestateTracer` reports, under
 //! an inspector that makes the same scan at native speed.
@@ -493,6 +493,7 @@ impl<CTX: ContextTr> Inspector<CTX> for ObservationInspector {
             opcode::SELFBALANCE => Some("SELFBALANCE"),
             opcode::EXTCODEHASH => Some("EXTCODEHASH"),
             opcode::EXTCODESIZE => Some("EXTCODESIZE"),
+            opcode::EXTCODECOPY => Some("EXTCODECOPY"),
             _ => None,
         };
     }

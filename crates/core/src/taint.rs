@@ -480,11 +480,14 @@ fn follow(logs: &[StructLog]) -> Result<HashSet<usize>, String> {
                 sink(&t_to.union(&t_len));
                 frame.memory.set(to, len, &t_from);
             }
+            // Another account's code, which settlement may see changed: the copied bytes carry
+            // the read, so using them pins the account's code.
             "EXTCODECOPY" => {
                 let (to, len) = (w(1)?, w(3)?);
                 let [t_account, t_to, t_from, t_len] = frame.pops()?;
                 sink(&t_to.union(&t_len));
-                frame.memory.set(to, len, &t_account.union(&t_from));
+                let copied = t_account.union(&t_from).union(&Taint::of(step));
+                frame.memory.set(to, len, &copied);
             }
             "KECCAK256" | "SHA3" => {
                 let (offset, len) = (w(0)?, w(1)?);
@@ -676,6 +679,40 @@ pub(crate) mod tests {
             ]),
             vec![1]
         );
+    }
+
+    /// `EXTCODECOPY(0x1234, 0, 0, 32)`, pushed then run at step 4.
+    const CODE_COPY: [(u64, &str, &[u64]); 5] = [
+        (1, "PUSH1", &[]),
+        (1, "PUSH1", &[32]),
+        (1, "PUSH1", &[0, 32]),
+        (1, "PUSH2", &[0, 0, 32]),
+        (1, "EXTCODECOPY", &[0x1234, 0, 0, 32]),
+    ];
+
+    #[test]
+    fn a_stored_code_copy_is_used() {
+        let mut steps = CODE_COPY.to_vec();
+        steps.extend([
+            (1, "PUSH1", &[][..]),
+            (1, "MLOAD", &[0]),
+            (1, "PUSH1", &[9]),
+            (1, "SSTORE", &[1, 9]),
+            (1, "STOP", &[]),
+        ]);
+        assert_eq!(used(&steps), vec![4]);
+    }
+
+    #[test]
+    fn an_unread_code_copy_is_unused() {
+        let mut steps = CODE_COPY.to_vec();
+        steps.extend([
+            (1, "PUSH1", &[][..]),
+            (1, "PUSH1", &[9]),
+            (1, "SSTORE", &[1, 9]),
+            (1, "STOP", &[]),
+        ]);
+        assert_eq!(used(&steps), Vec::<usize>::new());
     }
 
     #[test]
@@ -926,6 +963,25 @@ pub(crate) mod tests {
             [journal(steps), canonical(steps)]
         }
 
+        /// [`both`], with the log after each `EXTCODECOPY` showing one zero word of memory: the
+        /// bytes the copy wrote, without which it isn't pinned.
+        fn both_with_copied_memory(steps: &[(u64, &str, &[u64])]) -> [Vec<StateUpdate>; 2] {
+            let mut frame = trace(steps);
+            for at in 1..frame.struct_logs.len() {
+                if frame.struct_logs[at - 1].op.as_ref() == "EXTCODECOPY" {
+                    frame.struct_logs[at].memory = Some(vec!["00".repeat(32)]);
+                }
+            }
+            [
+                crate::compute_state_updates(frame.clone(), Some(TARGET))
+                    .expect("journal walk")
+                    .state_updates,
+                crate::compute_state_updates_canonical(frame, TARGET)
+                    .expect("canonical walk")
+                    .0,
+            ]
+        }
+
         fn checks(updates: &[StateUpdate]) -> usize {
             updates.iter().filter(|u| u.is_check()).count()
         }
@@ -954,6 +1010,138 @@ pub(crate) mod tests {
                 (1, "STOP", &[]),
             ]) {
                 assert_eq!(checks(&updates), 0, "{updates:?}");
+            }
+        }
+
+        /// SSTORE(1, MLOAD(0)) after EXTCODECOPY(0x1234, 0, 0, 32): both walks pin the copied
+        /// account's code where the copy happened, before the write that uses it.
+        #[test]
+        fn a_used_code_copy_is_checked_where_it_happened() {
+            let account = Address::from_word(U256::from(0x1234).into());
+            let mut steps = super::CODE_COPY.to_vec();
+            steps.extend([
+                (1, "PUSH1", &[][..]),
+                (1, "MLOAD", &[0]),
+                (1, "PUSH1", &[9]),
+                (1, "SSTORE", &[1, 9]),
+                (1, "STOP", &[]),
+            ]);
+            for updates in both_with_copied_memory(&steps) {
+                assert!(
+                    matches!(updates.as_slice(), [StateUpdate::CodehashCheck(c), StateUpdate::Store(_)]
+                        if c.account == account),
+                    "{updates:?}"
+                );
+                assert_eq!(
+                    crate::observe::unresolved_code_accounts(&updates),
+                    vec![account]
+                );
+            }
+        }
+
+        /// Code the trace deployed is replayed at settlement, so a copy of it isn't pinned to
+        /// code fetched from before the deployment (SSTORE2's write-then-read).
+        #[test]
+        fn a_copy_of_code_the_trace_deployed_is_not_pinned() {
+            // CREATE(0, 0, 0) deploys 0x1234, then the consumer copies and stores its code.
+            let mut steps: Vec<(u64, &str, &[u64])> = vec![
+                (1, "PUSH1", &[]),
+                (1, "PUSH1", &[0]),
+                (1, "PUSH1", &[0, 0]),
+                (1, "CREATE", &[0, 0, 0]),
+                (2, "STOP", &[]),
+                (1, "POP", &[0x1234]),
+            ];
+            steps.extend(super::CODE_COPY);
+            steps.extend([
+                (1, "PUSH1", &[][..]),
+                (1, "MLOAD", &[0]),
+                (1, "PUSH1", &[9]),
+                (1, "SSTORE", &[1, 9]),
+                (1, "STOP", &[]),
+            ]);
+            for updates in both_with_copied_memory(&steps) {
+                assert!(
+                    !updates
+                        .iter()
+                        .any(|u| matches!(u, StateUpdate::CodehashCheck(_))),
+                    "{updates:?}"
+                );
+                assert!(
+                    updates.iter().any(|u| matches!(u, StateUpdate::Store(_))),
+                    "{updates:?}"
+                );
+            }
+        }
+
+        /// A deployment a failed frame rolled back never happened, so a later copy of that
+        /// address is pinned like any other.
+        #[test]
+        fn a_copy_of_a_rolled_back_deployment_is_pinned() {
+            let account = Address::from_word(U256::from(0x1234).into());
+            // CALL a callee that deploys 0x1234, then reverts with data; the caller carries on,
+            // then copies and stores 0x1234's code.
+            let mut steps = super::call_steps(1, "CALL");
+            steps.extend([
+                (2, "PUSH1", &[][..]),
+                (2, "PUSH1", &[0]),
+                (2, "PUSH1", &[0, 0]),
+                (2, "CREATE", &[0, 0, 0]),
+                (3, "STOP", &[]),
+                (2, "POP", &[0x1234]),
+                (2, "PUSH1", &[]),
+                (2, "PUSH1", &[0x2a]),
+                (2, "MSTORE", &[0, 0x2a]),
+                (2, "PUSH1", &[]),
+                (2, "PUSH1", &[0x20]),
+                (2, "REVERT", &[0, 0x20]),
+                (1, "POP", &[0]),
+            ]);
+            steps.extend(super::CODE_COPY);
+            steps.extend([
+                (1, "PUSH1", &[][..]),
+                (1, "MLOAD", &[0]),
+                (1, "PUSH1", &[9]),
+                (1, "SSTORE", &[1, 9]),
+                (1, "STOP", &[]),
+            ]);
+            for updates in both_with_copied_memory(&steps) {
+                assert!(
+                    updates.iter().any(
+                        |u| matches!(u, StateUpdate::CodehashCheck(c) if c.account == account)
+                    ),
+                    "{updates:?}"
+                );
+            }
+        }
+
+        /// Likewise the size of code the trace deployed: a pin fetched from before the deploy
+        /// would fail analysis on a size mismatch, where settlement replays the deploy anyway.
+        #[test]
+        fn the_size_of_code_the_trace_deployed_is_not_pinned() {
+            // CREATE(0, 0, 0) deploys 0x1234; SSTORE(1, EXTCODESIZE(0x1234)).
+            let steps: Vec<(u64, &str, &[u64])> = vec![
+                (1, "PUSH1", &[]),
+                (1, "PUSH1", &[0]),
+                (1, "PUSH1", &[0, 0]),
+                (1, "CREATE", &[0, 0, 0]),
+                (2, "STOP", &[]),
+                (1, "EXTCODESIZE", &[0x1234]),
+                (1, "PUSH1", &[5]),
+                (1, "SSTORE", &[1, 5]),
+                (1, "STOP", &[]),
+            ];
+            for updates in both(&steps) {
+                assert!(
+                    !updates
+                        .iter()
+                        .any(|u| matches!(u, StateUpdate::CodehashCheck(_))),
+                    "{updates:?}"
+                );
+                assert!(
+                    updates.iter().any(|u| matches!(u, StateUpdate::Store(_))),
+                    "{updates:?}"
+                );
             }
         }
 

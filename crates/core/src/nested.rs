@@ -21,8 +21,8 @@ use sha2::{Digest, Sha256};
 pub use crate::encoding::encode_state_updates_to_abi as encoded_program;
 use crate::heuristic::{BASE_TX_COST, COLD_ACCOUNT_ACCESS_COST};
 use crate::observe::{
-    Await, ExitData, PendingRead, call_pin, charge_stateless_read, code_check, dedupe_checks,
-    is_precompile, stack_top, static_check,
+    Await, Deployments, ExitData, PendingRead, call_pin, charge_stateless_read, code_check,
+    dedupe_checks, is_precompile, stack_top, static_check,
 };
 use crate::sim_profile::STATE_TRACKER_SLOT;
 use crate::stateless::StatelessReads;
@@ -806,6 +806,7 @@ fn split_frame_tree(
     let mut pending: Option<PendingFrame> = None;
     let mut exits = ExitData::default();
     let mut pending_read: Option<(u64, PendingRead)> = None;
+    let mut deployments = Deployments::default();
     // Which observations each program's effects depend on; the rest stay unpinned. Of the reads
     // that are, those whose callee ran stateless code are pinned by that code.
     let usage = Usage::of(&trace.struct_logs);
@@ -816,9 +817,10 @@ fn split_frame_tree(
         let op = struct_log.op.as_ref().to_string();
 
         exits.step(&struct_log)?;
+        deployments.step(&struct_log);
         if let Some((read_depth, read)) = pending_read.take()
             && depth == read_depth
-            && let Some(check) = stack_top(&struct_log, 0).and_then(|result| read.check(result))
+            && let Some(check) = read.check_from(&struct_log)
         {
             frames
                 .last_mut()
@@ -1031,6 +1033,7 @@ fn split_frame_tree(
             && !op_errored
             && usage.used(log_index)
             && let Some(read) = PendingRead::of(&struct_log, cur_ctx)
+            && !deployments.read_by(&read)
         {
             pending_read = Some((depth, read));
         }
@@ -2249,6 +2252,39 @@ mod tests {
         );
         assert!(
             matches!(&updates[3], StateUpdate::CodehashCheck(c) if c.account == B && c.codehash.is_zero())
+        );
+    }
+
+    /// A code copy is pinned by the copied account's code, checked against the bytes the trace
+    /// copied once that code is fetched (#269).
+    #[test]
+    fn a_code_copy_is_checked() {
+        let mut next = result(1, U256::ZERO);
+        next.memory = Some(vec![format!("0a0b0c{}", "00".repeat(29))]);
+        let tree = split(
+            vec![
+                log(
+                    "EXTCODECOPY",
+                    1,
+                    1_000_000,
+                    &[word(C), U256::ZERO, U256::from(1), U256::from(3)],
+                    0,
+                ),
+                next,
+            ],
+            &[],
+        );
+        let mut updates = tree.frames[0].updates.clone();
+        assert_eq!(crate::observe::unresolved_code_accounts(&updates), vec![C]);
+        let wrong = HashMap::from([(C, Bytes::from_static(&[0xff, 0x0a, 0x0b, 0xff]))]);
+        assert!(crate::observe::resolve_code_sizes(&mut updates.clone(), &wrong).is_err());
+        let code = Bytes::from_static(&[0xff, 0x0a, 0x0b, 0x0c]);
+        crate::observe::resolve_code_sizes(&mut updates, &HashMap::from([(C, code.clone())]))
+            .unwrap();
+        assert!(
+            matches!(updates.as_slice(), [StateUpdate::CodehashCheck(c)]
+                if c.account == C && c.codehash == keccak256(&code)),
+            "{updates:?}"
         );
     }
 

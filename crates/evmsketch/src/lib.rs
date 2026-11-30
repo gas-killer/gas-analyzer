@@ -149,7 +149,7 @@ use gas_analyzer_core::nested::{
     FrameProgram, NestingCostModel, compute_frame_tree_canonical,
     compute_frame_tree_canonical_running_reads, without_nested_ops,
 };
-use gas_analyzer_core::observe::unpin_stateless_reads;
+use gas_analyzer_core::observe::{drop_code_reads_of, unpin_stateless_reads};
 use gas_analyzer_core::sim_profile::STATE_TRACKER_SLOT;
 use gas_analyzer_core::{
     Opcode, PrestateEligibility, SignatureType, StateUpdate, build_state_updates_from_prestate,
@@ -160,10 +160,10 @@ use gas_analyzer_core::{
 use gas_analyzer_estimator::SimEnvOpts;
 pub use gas_analyzer_estimator::{PrecedingTx, reverting_context};
 use gas_analyzer_rpc::{
-    MuxedTraces, get_call_frame_from_call_with_profile, get_observation_from_call_with_profile,
-    get_prestate_diff_and_call_frame_with_profile, get_prestate_diff_from_call_with_profile,
-    get_prestate_from_call_with_profile, get_trace_from_call_with_profile, resolve_code_hashes,
-    sets_code,
+    MuxedTraces, authorities, get_call_frame_from_call_with_profile,
+    get_observation_from_call_with_profile, get_prestate_diff_and_call_frame_with_profile,
+    get_prestate_diff_from_call_with_profile, get_prestate_from_call_with_profile,
+    get_trace_from_call_with_profile, resolve_code_hashes, sets_code,
 };
 
 // ============================================================================
@@ -1365,6 +1365,7 @@ pub async fn call_to_encoded_state_updates_with_evmsketch_profiled(
     // without it.
     let tx_value = tx_request.value.unwrap_or_default();
     let sets_code = sets_code(&tx_request);
+    let authorities = authorities(&tx_request);
 
     // Collect storage hints from the EIP-2930 access list before tx_request
     // is consumed by get_trace_from_call. Address-only entries (no storage keys)
@@ -1406,9 +1407,10 @@ pub async fn call_to_encoded_state_updates_with_evmsketch_profiled(
         parse,
     } = extracted;
     // EIP-7702 authorizations change code before the call runs, so the block's code isn't what
-    // ran: check stateless reads by running them.
+    // ran: check stateless reads by running them, and leave the authorities' code reads unpinned.
     if sets_code {
         unpin_stateless_reads(&mut state_updates)?;
+        drop_code_reads_of(&mut state_updates, &authorities);
     }
     // A read pinned by its code is never run at settlement: its gas leaves the call gas.
     let pinned_gas = resolve_code_hashes(&provider, block_id, &mut state_updates).await?;
@@ -2009,6 +2011,7 @@ pub async fn call_to_frame_tree_with_evmsketch(
     let caller_address = tx_request.from.unwrap_or_default();
     let tx_value = tx_request.value.unwrap_or_default();
     let sets_code = sets_code(&tx_request);
+    let authorities = authorities(&tx_request);
     let block = BlockId::Number(BlockNumberOrTag::Number(block_number));
 
     let mut trace_fetch = Duration::ZERO;
@@ -2082,6 +2085,8 @@ pub async fn call_to_frame_tree_with_evmsketch(
     let parse = started.elapsed();
     tracing::Span::current().record("frame_count", tree.frames.len());
     for frame in &mut tree.frames {
+        // Code the authorizations set isn't the block's: those reads stay unpinned.
+        drop_code_reads_of(&mut frame.updates, &authorities);
         // A read pinned by its code is never run at settlement: its gas leaves the call gas.
         let pinned_gas = resolve_code_hashes(&provider, block, &mut frame.updates).await?;
         tree.call_gas_total = tree.call_gas_total.saturating_sub(pinned_gas);
@@ -4238,6 +4243,85 @@ mod tests {
                     "{encoding:?}: the dropped result goes unpinned"
                 );
             }
+        }
+
+        /// A consumer that stores a word of another contract's code: the walk pins that code
+        /// where the copy happened, the pin holds on the state the trace ran on, and settlement
+        /// fails it with `ObservationMismatch` once the code changes (#269).
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "spawns a local anvil; requires foundry on PATH"]
+        async fn a_code_copy_pin_fails_once_the_code_changes() {
+            let anvil = spawn_as_sepolia().await;
+            let provider = anvil.provider();
+            let consumer = address!("0x0000000000000000000000000000000000001013");
+            let data = address!("0x0000000000000000000000000000000000001014");
+            let mine = || async {
+                let _: serde_json::Value = provider
+                    .raw_request("evm_mine".into(), ())
+                    .await
+                    .expect("evm_mine");
+            };
+            let code = hex_code("aabbccdd 00112233");
+            set_code(&provider, data, code.clone()).await;
+            // EXTCODECOPY(data, 0, 0, 32); SSTORE(1, MLOAD(0)); STOP
+            set_code(
+                &provider,
+                consumer,
+                hex_code(&format!(
+                    "6020 6000 6000 73{} 3c 6000 51 6001 55 00",
+                    addr_hex(data)
+                )),
+            )
+            .await;
+            mine().await;
+            let block = provider.get_block_number().await.expect("block number");
+
+            let trace = get_trace_from_call(&provider, call_request(consumer), block.into())
+                .await
+                .expect("trace");
+            let (mut updates, _, _) =
+                gas_analyzer_core::compute_state_updates_canonical(trace, consumer)
+                    .expect("canonical walk");
+            gas_analyzer_rpc::resolve_code_hashes(&provider, block.into(), &mut updates)
+                .await
+                .expect("the copied code resolves");
+            assert!(
+                matches!(updates.as_slice(), [StateUpdate::CodehashCheck(c), StateUpdate::Store(_)]
+                    if c.account == data && c.codehash == alloy::primitives::keccak256(&code)),
+                "{updates:?}"
+            );
+
+            let caller = call_request(consumer).from.expect("a caller");
+            let cache = EvmSketchExecutorCache::new(4);
+            let estimate = |block: u64| {
+                let (cache, updates, url) = (&cache, &updates, &anvil.url);
+                async move {
+                    cache
+                        .get_or_build(url, block)
+                        .await
+                        .expect("executor")
+                        .estimate_state_changes_gas_with_hints_timed(
+                            consumer,
+                            caller,
+                            updates,
+                            &HashMap::new(),
+                            U256::ZERO,
+                        )
+                        .await
+                }
+            };
+            estimate(block)
+                .await
+                .expect("the pin holds where the trace ran");
+
+            set_code(&provider, data, hex_code("aabbccdd 00112234")).await;
+            mine().await;
+            let moved = provider.get_block_number().await.expect("block number");
+            let err = estimate(moved).await.expect_err("the code moved");
+            let mismatch = gas_analyzer_estimator::observation_mismatch(&err)
+                .unwrap_or_else(|| panic!("an ObservationMismatch: {err:#}"));
+            assert_eq!(mismatch.index, U256::ZERO);
+            assert_eq!(mismatch.expected, alloy::primitives::keccak256(&code));
         }
 
         /// The gas estimate must replay the payload with the call's `msg.value`. A consumer that
