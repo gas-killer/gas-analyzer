@@ -45,17 +45,18 @@ fn print_failed_call_trace(
     }
 }
 
-/// When a replay reverts and the program left out a `TSTORE`, say so: a program has no op for
-/// transient storage, so a callback guard that reads back what the root stored (Morpho's
-/// `onMorphoFlashLoan`, Bundler3's `initiator()`) sees 0 at replay and reverts (#214).
+/// When a replay reverts and the program left out a `TSTORE`, say it may be why: a program has
+/// no op for transient storage, so a callback guard that reads back what the root stored
+/// (Morpho's `onMorphoFlashLoan`, Bundler3's `initiator()`) sees 0 at replay and reverts (#214).
 #[cfg(feature = "evmsketch")]
 fn print_transient_storage_hint(skipped_opcodes: &std::collections::HashSet<String>) {
     if skipped_opcodes.contains("TSTORE") {
         println!(
             "   {}: the program's scope writes transient storage (TSTORE), which a program \
-             can't express. A callback that reads it back during the replay sees 0, so this \
-             transaction can't be settled as a program (gas-analyzer#214).",
-            "Likely cause".yellow()
+             can't express. If a callback reads it back during the replay (a callback guard, \
+             say), it sees 0 and reverts (gas-analyzer#214). A TSTORE that is cleared before \
+             any call, such as a reentrancy lock, is harmless.",
+            "Possible cause".yellow()
         );
     }
 }

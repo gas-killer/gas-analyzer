@@ -723,9 +723,9 @@ pub async fn gaskiller_reporter(
         skipped_opcodes: skipped_opcodes_set,
         ..
     } = compute_state_updates(trace, receipt.to)?;
-    // A mined transaction's stateless reads are checked by running them (see
+    // A mined transaction's code reads are left unpinned (see
     // `TxStateExtractor::unpin_code_reads`).
-    unpin_stateless_reads(&mut state_updates)?;
+    drop_unresolved_code_sizes(&mut state_updates)?;
     let skipped_opcodes = skipped_opcodes_set
         .into_iter()
         .collect::<Vec<_>>()
