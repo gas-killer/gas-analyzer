@@ -21,8 +21,8 @@ use sha2::{Digest, Sha256};
 pub use crate::encoding::encode_state_updates_to_abi as encoded_program;
 use crate::heuristic::{BASE_TX_COST, COLD_ACCOUNT_ACCESS_COST};
 use crate::observe::{
-    Await, ExitData, PendingRead, call_pin, charge_stateless_read, code_check, dedupe_checks,
-    is_precompile, stack_top, static_check,
+    Await, Deployments, ExitData, PendingRead, call_pin, charge_stateless_read, code_check,
+    dedupe_checks, is_precompile, stack_top, static_check,
 };
 use crate::sim_profile::STATE_TRACKER_SLOT;
 use crate::stateless::StatelessReads;
@@ -806,6 +806,7 @@ fn split_frame_tree(
     let mut pending: Option<PendingFrame> = None;
     let mut exits = ExitData::default();
     let mut pending_read: Option<(u64, PendingRead)> = None;
+    let mut deployments = Deployments::default();
     // Which observations each program's effects depend on; the rest stay unpinned. Of the reads
     // that are, those whose callee ran stateless code are pinned by that code.
     let usage = Usage::of(&trace.struct_logs);
@@ -816,6 +817,7 @@ fn split_frame_tree(
         let op = struct_log.op.as_ref().to_string();
 
         exits.step(&struct_log)?;
+        deployments.step(&struct_log);
         if let Some((read_depth, read)) = pending_read.take()
             && depth == read_depth
             && let Some(check) = read.check_from(&struct_log)
@@ -1031,6 +1033,7 @@ fn split_frame_tree(
             && !op_errored
             && usage.used(log_index)
             && let Some(read) = PendingRead::of(&struct_log, cur_ctx)
+            && !deployments.copied_by(&read)
         {
             pending_read = Some((depth, read));
         }

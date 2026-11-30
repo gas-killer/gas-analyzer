@@ -19,7 +19,7 @@
 //! the check ([`unpin_stateless_reads`]). A pricer running on state the pins may not
 //! hold against leaves them out (see [`crate::heuristic::unpinned_for_pricing`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rpc_types::trace::geth::StructLog;
@@ -261,71 +261,71 @@ fn marked_size(codehash: B256) -> Option<u64> {
 }
 
 /// The marker a `CODEHASH_CHECK` from `EXTCODECOPY` carries until [`resolve_code_sizes`]
-/// replaces it: the trace shows some of the code's bytes, not its hash. The low 8 bytes say what
-/// was copied, so the code fetched for it can be checked against the trace (see [`CodeCopy`]).
-const CODE_COPY_MARKER: [u8; 24] = *b"gaskiller.extcodecopy\0\0\0";
+/// replaces it: the trace shows some of the code's bytes, not its hash. The 8-byte tag leaves the
+/// other 24 bytes to say what was copied, so the code fetched for it can be checked against the
+/// trace (see [`CodeCopy`]).
+const CODE_COPY_MARKER: [u8; 8] = *b"gk.xcopy";
 
-/// What an `EXTCODECOPY` copied, as its marker's low 8 bytes hold it: where in the code the copy
-/// started (4 bytes), how many bytes it copied (2) and the first 2 bytes of the copied bytes'
-/// hash (2). All zero when the trace couldn't say (no memory, or a copy too far or too long to
-/// fit), and the fetched code is then pinned unchecked.
+/// What an `EXTCODECOPY` copied, as its marker holds it after the tag: where in the code the copy
+/// started (4 bytes), how many bytes it copied (4) and the first 16 bytes of the copied bytes'
+/// hash. All zero when the trace doesn't show the copied bytes (no memory), which
+/// [`resolve_code_sizes`] refuses to pin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CodeCopy {
     offset: u32,
-    len: u16,
-    fingerprint: [u8; 2],
+    len: u32,
+    fingerprint: [u8; 16],
 }
 
 impl CodeCopy {
     const UNKNOWN: Self = Self {
         offset: 0,
         len: 0,
-        fingerprint: [0; 2],
+        fingerprint: [0; 16],
     };
 
-    /// The copy of `len` bytes of code from `offset`, which `copied` holds, if they fit.
+    /// The copy of `len` bytes of code from `offset`, which `copied` holds. An offset past
+    /// `u32::MAX` is past any code's end, so it copies the zeros an offset of `u32::MAX` does.
     fn of(offset: U256, len: U256, copied: Option<&[u8]>) -> Self {
-        match (u32::try_from(offset), u16::try_from(len), copied) {
-            (Ok(offset), Ok(len), Some(copied)) if len > 0 && copied.len() == usize::from(len) => {
-                Self {
-                    offset,
-                    len,
-                    fingerprint: Self::fingerprint(copied),
-                }
-            }
+        let offset = u32::try_from(offset).unwrap_or(u32::MAX);
+        match (u32::try_from(len), copied) {
+            (Ok(len), Some(copied)) if len > 0 && copied.len() == len as usize => Self {
+                offset,
+                len,
+                fingerprint: Self::fingerprint(copied),
+            },
             _ => Self::UNKNOWN,
         }
     }
 
-    fn fingerprint(bytes: &[u8]) -> [u8; 2] {
-        let hash = keccak256(bytes);
-        [hash[0], hash[1]]
+    fn fingerprint(bytes: &[u8]) -> [u8; 16] {
+        keccak256(bytes)[..16].try_into().expect("16 bytes")
     }
 
     fn marker(self) -> B256 {
         let mut word = [0u8; 32];
-        word[..24].copy_from_slice(&CODE_COPY_MARKER);
-        word[24..28].copy_from_slice(&self.offset.to_be_bytes());
-        word[28..30].copy_from_slice(&self.len.to_be_bytes());
-        word[30..].copy_from_slice(&self.fingerprint);
+        word[..8].copy_from_slice(&CODE_COPY_MARKER);
+        word[8..12].copy_from_slice(&self.offset.to_be_bytes());
+        word[12..16].copy_from_slice(&self.len.to_be_bytes());
+        word[16..].copy_from_slice(&self.fingerprint);
         B256::from(word)
     }
 
     fn of_marker(codehash: B256) -> Option<Self> {
-        (codehash[..24] == CODE_COPY_MARKER).then(|| Self {
-            offset: u32::from_be_bytes(codehash[24..28].try_into().expect("4 bytes")),
-            len: u16::from_be_bytes(codehash[28..30].try_into().expect("2 bytes")),
-            fingerprint: [codehash[30], codehash[31]],
+        (codehash[..8] == CODE_COPY_MARKER).then(|| Self {
+            offset: u32::from_be_bytes(codehash[8..12].try_into().expect("4 bytes")),
+            len: u32::from_be_bytes(codehash[12..16].try_into().expect("4 bytes")),
+            fingerprint: codehash[16..].try_into().expect("16 bytes"),
         })
     }
 
     /// Whether `code` gives the bytes the trace copied, zero-padded past its end as
-    /// `EXTCODECOPY` pads them. An unknown copy matches any code.
+    /// `EXTCODECOPY` pads them. An unknown copy matches nothing.
     fn matches(self, code: &[u8]) -> bool {
         if self == Self::UNKNOWN {
-            return true;
+            return false;
         }
-        let mut copied = vec![0u8; usize::from(self.len)];
+        let mut copied = vec![0u8; self.len as usize];
         let start = (self.offset as usize).min(code.len());
         let end = start.saturating_add(copied.len()).min(code.len());
         copied[..end - start].copy_from_slice(&code[start..end]);
@@ -457,6 +457,42 @@ fn unpin_reads_where(
     Ok(())
 }
 
+/// The accounts the trace has deployed code to so far. Settlement replays a deployment rather
+/// than reading it from the state the trace started on, so a copy of code deployed this way isn't
+/// pinned to code fetched from that state (which predates it): it's left unpinned, as before code
+/// copies were pinned at all. Like `stateless`'s, a deployment counts once its `CREATE` or
+/// `CREATE2` resumes with a nonzero address.
+#[derive(Debug, Default)]
+pub(crate) struct Deployments {
+    created: HashSet<Address>,
+    /// The depths of the `CREATE`s and `CREATE2`s whose resume log is still to come.
+    creating: Vec<u64>,
+}
+
+impl Deployments {
+    /// Feed every struct log, in order, before the walk looks at it.
+    pub(crate) fn step(&mut self, log: &StructLog) {
+        while let Some(&create_depth) = self.creating.last()
+            && create_depth >= log.depth
+        {
+            self.creating.pop();
+            if create_depth == log.depth
+                && let Some(address) = stack_top(log, 0).filter(|a| !a.is_zero())
+            {
+                self.created.insert(Address::from_word(address.into()));
+            }
+        }
+        if matches!(log.op.as_ref(), "CREATE" | "CREATE2") && log.error.is_none() {
+            self.creating.push(log.depth);
+        }
+    }
+
+    /// Whether `read` copies code the trace deployed, which isn't pinned.
+    pub(crate) fn copied_by(&self, read: &PendingRead) -> bool {
+        matches!(read, PendingRead::CodeCopy { account, .. } if self.created.contains(account))
+    }
+}
+
 /// A read with no frame of its own, whose result is on the next log: on top of its stack, or,
 /// for `EXTCODECOPY`, in its memory.
 #[derive(Debug, Clone, Copy)]
@@ -504,13 +540,14 @@ impl PendingRead {
                 offset,
                 len,
             } => {
-                if is_precompile(account) {
+                // A precompile's code can't change, and an empty copy reads nothing.
+                if is_precompile(account) || len.is_zero() {
                     return None;
                 }
                 // Memory as the next step sees it holds what the copy wrote.
-                let copied = match (usize::try_from(to), usize::try_from(len)) {
-                    (Ok(to), Ok(len)) if next.memory.is_some() && len <= usize::from(u16::MAX) => {
-                        Some(memory_slice(next, to, len))
+                let copied = match (usize::try_from(to), u32::try_from(len)) {
+                    (Ok(to), Ok(len)) if next.memory.is_some() => {
+                        Some(memory_slice(next, to, len as usize))
                     }
                     _ => None,
                 };
@@ -723,8 +760,10 @@ fn pins_code(code: &Bytes) -> bool {
 ///
 /// Fails if an `EXTCODESIZE` read's account has no code in `code`, or not of the size the trace
 /// saw (code deployed earlier in the same transaction, say), since the program would then pin
-/// the wrong code. Likewise for an `EXTCODECOPY` read whose account's code isn't in `code`, or
-/// doesn't give the bytes the trace copied; an account with no code is pinned as empty.
+/// the wrong code. Likewise for an `EXTCODECOPY` read whose account's code isn't in `code`,
+/// doesn't give the bytes the trace copied, or whose copied bytes the trace doesn't show; an
+/// account with no code is pinned as empty. (The walks don't pin a copy of code the trace
+/// deployed: see [`Deployments`].)
 ///
 /// Returns the gas the pinned reads cost in the trace: the walks counted it in the program's
 /// call gas as settlement running them again, which it no longer does.
@@ -769,10 +808,16 @@ pub fn resolve_code_sizes(
             let Some(bytes) = code.get(&check.account) else {
                 bail!("no code fetched for {}, read by EXTCODECOPY", check.account);
             };
+            if copy == CodeCopy::UNKNOWN {
+                bail!(
+                    "the trace doesn't show what EXTCODECOPY copied from {}, so its code can't \
+                     be checked against it",
+                    check.account
+                );
+            }
             if !copy.matches(bytes) {
                 bail!(
-                    "{}'s code at the traced block isn't what the trace copied from it (code \
-                     deployed earlier in the same transaction, say)",
+                    "{}'s code at the traced block isn't what the trace copied from it",
                     check.account
                 );
             }
@@ -1312,18 +1357,38 @@ mod tests {
         assert!(matches!(&updates[0], StateUpdate::CodehashCheck(c) if c.codehash.is_zero()));
     }
 
-    /// A copy the trace's memory doesn't show is pinned to whatever code is fetched.
+    /// A copy the trace's memory doesn't show can't be checked against the code fetched for
+    /// it, so it isn't pinned to that code.
     #[test]
-    fn a_code_copy_without_memory_is_pinned_unchecked() {
+    fn a_code_copy_without_memory_is_refused() {
         let account = address!("0x00000000000000000000000000000000000c0de0");
         let (read, mut next) = code_copy(account, 0, &[1]);
         next.memory = None;
         let mut updates = vec![read.check_from(&next).unwrap()];
         let code = Bytes::from_static(&[9, 9]);
-        resolve_code_sizes(&mut updates, &HashMap::from([(account, code.clone())])).unwrap();
-        assert!(
-            matches!(&updates[0], StateUpdate::CodehashCheck(c) if c.codehash == keccak256(&code))
-        );
+        assert!(resolve_code_sizes(&mut updates, &HashMap::from([(account, code)])).is_err());
+    }
+
+    /// An empty copy reads nothing, so it pins nothing, even where every read is pinned.
+    #[test]
+    fn an_empty_code_copy_pins_nothing() {
+        let account = address!("0x00000000000000000000000000000000000c0de0");
+        let (read, next) = code_copy(account, 0, &[]);
+        assert!(read.check_from(&next).is_none());
+    }
+
+    /// A copy far past the code's end reads zeros, whatever the code.
+    #[test]
+    fn a_code_copy_past_u32_reads_zeros() {
+        let account = address!("0x00000000000000000000000000000000000c0de0");
+        let copy = CodeCopy::of(U256::MAX, U256::from(2), Some(&[0, 0]));
+        assert!(copy.matches(&[1, 2, 3]));
+        assert!(!CodeCopy::of(U256::MAX, U256::from(2), Some(&[0, 1])).matches(&[1, 2, 3]));
+        let check = StateUpdate::CodehashCheck(IStateUpdateTypes::CodehashCheck {
+            account,
+            codehash: copy.marker(),
+        });
+        assert_eq!(unresolved_code_accounts(&[check]), vec![account]);
     }
 
     #[test]

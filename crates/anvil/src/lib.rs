@@ -826,15 +826,15 @@ impl<P: Provider + DebugApi> TxStateExtractor<P> {
     /// names: code at the block's end can differ from what ran (an EIP-7702 re-delegation later
     /// in the block, say). Pinned with that code, an `EXTCODESIZE` check whose size still matches
     /// would carry the wrong hash, and the program could never settle (#276). So stateless reads
-    /// are checked by running them, and code-size checks are dropped, as on the paths that can't
-    /// fetch code.
+    /// are checked by running them, and `EXTCODESIZE` and `EXTCODECOPY` checks are dropped, as
+    /// on the paths that can't fetch code.
     fn unpin_code_reads(tx_hash: FixedBytes<32>, updates: &mut Vec<StateUpdate>) -> Result<()> {
         let unpinned = drop_unresolved_code_sizes(updates)?;
         if !unpinned.is_empty() {
             tracing::debug!(
                 %tx_hash,
                 accounts = ?unpinned,
-                "code sizes left unpinned for a mined transaction"
+                "code reads left unpinned for a mined transaction"
             );
         }
         Ok(())

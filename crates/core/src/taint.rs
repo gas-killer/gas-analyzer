@@ -1020,6 +1020,41 @@ pub(crate) mod tests {
             }
         }
 
+        /// Code the trace deployed is replayed at settlement, so a copy of it isn't pinned to
+        /// code fetched from before the deployment (SSTORE2's write-then-read).
+        #[test]
+        fn a_copy_of_code_the_trace_deployed_is_not_pinned() {
+            // CREATE(0, 0, 0) deploys 0x1234, then the consumer copies and stores its code.
+            let mut steps: Vec<(u64, &str, &[u64])> = vec![
+                (1, "PUSH1", &[]),
+                (1, "PUSH1", &[0]),
+                (1, "PUSH1", &[0, 0]),
+                (1, "CREATE", &[0, 0, 0]),
+                (2, "STOP", &[]),
+                (1, "POP", &[0x1234]),
+            ];
+            steps.extend(super::CODE_COPY);
+            steps.extend([
+                (1, "PUSH1", &[][..]),
+                (1, "MLOAD", &[0]),
+                (1, "PUSH1", &[9]),
+                (1, "SSTORE", &[1, 9]),
+                (1, "STOP", &[]),
+            ]);
+            for updates in both(&steps) {
+                assert!(
+                    !updates
+                        .iter()
+                        .any(|u| matches!(u, StateUpdate::CodehashCheck(_))),
+                    "{updates:?}"
+                );
+                assert!(
+                    updates.iter().any(|u| matches!(u, StateUpdate::Store(_))),
+                    "{updates:?}"
+                );
+            }
+        }
+
         #[test]
         fn a_repeated_read_is_checked_once() {
             // SSTORE(0, SELFBALANCE); SSTORE(1, SELFBALANCE): a write to the consumer's storage
