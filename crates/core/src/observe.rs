@@ -458,10 +458,11 @@ fn unpin_reads_where(
 }
 
 /// The accounts the trace has deployed code to so far. Settlement replays a deployment rather
-/// than reading it from the state the trace started on, so a copy of code deployed this way isn't
-/// pinned to code fetched from that state (which predates it): it's left unpinned, as before code
-/// copies were pinned at all. Like `stateless`'s, a deployment counts once its `CREATE` or
-/// `CREATE2` resumes with a nonzero address.
+/// than reading it from the state the trace started on, so an `EXTCODESIZE` or `EXTCODECOPY` of
+/// code deployed this way isn't pinned to code fetched from that state (which predates it): it's
+/// left unpinned. (An `EXTCODEHASH` carries its hash from the trace, so it still pins.) Like
+/// `stateless`'s, a deployment counts once its `CREATE` or `CREATE2` resumes with a nonzero
+/// address.
 #[derive(Debug, Default)]
 pub(crate) struct Deployments {
     created: HashSet<Address>,
@@ -487,9 +488,14 @@ impl Deployments {
         }
     }
 
-    /// Whether `read` copies code the trace deployed, which isn't pinned.
-    pub(crate) fn copied_by(&self, read: &PendingRead) -> bool {
-        matches!(read, PendingRead::CodeCopy { account, .. } if self.created.contains(account))
+    /// Whether `read` sizes or copies code the trace deployed, which isn't pinned.
+    pub(crate) fn read_by(&self, read: &PendingRead) -> bool {
+        match read {
+            PendingRead::CodeSize(account) | PendingRead::CodeCopy { account, .. } => {
+                self.created.contains(account)
+            }
+            PendingRead::Balance(_) | PendingRead::Codehash(_) => false,
+        }
     }
 }
 
@@ -759,11 +765,10 @@ fn pins_code(code: &Bytes) -> bool {
 /// [`unpin_stateless_reads`]).
 ///
 /// Fails if an `EXTCODESIZE` read's account has no code in `code`, or not of the size the trace
-/// saw (code deployed earlier in the same transaction, say), since the program would then pin
-/// the wrong code. Likewise for an `EXTCODECOPY` read whose account's code isn't in `code`,
-/// doesn't give the bytes the trace copied, or whose copied bytes the trace doesn't show; an
-/// account with no code is pinned as empty. (The walks don't pin a copy of code the trace
-/// deployed: see [`Deployments`].)
+/// saw, since the program would then pin the wrong code. Likewise for an `EXTCODECOPY` read
+/// whose account's code isn't in `code`, doesn't give the bytes the trace copied, or whose copied
+/// bytes the trace doesn't show; an account with no code is pinned as empty. (The walks don't pin
+/// a size or copy of code the trace deployed: see [`Deployments`].)
 ///
 /// Returns the gas the pinned reads cost in the trace: the walks counted it in the program's
 /// call gas as settlement running them again, which it no longer does.

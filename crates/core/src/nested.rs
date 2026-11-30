@@ -1033,7 +1033,7 @@ fn split_frame_tree(
             && !op_errored
             && usage.used(log_index)
             && let Some(read) = PendingRead::of(&struct_log, cur_ctx)
-            && !deployments.copied_by(&read)
+            && !deployments.read_by(&read)
         {
             pending_read = Some((depth, read));
         }

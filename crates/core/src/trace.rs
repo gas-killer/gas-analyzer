@@ -493,7 +493,7 @@ pub fn compute_state_updates(trace: DefaultFrame, origin: Option<Address>) -> Re
                     target_depth = depth + 1;
                 }
             } else if let Some(read) = PendingRead::of(&struct_log, origin)
-                && !deployments.copied_by(&read)
+                && !deployments.read_by(&read)
             {
                 pending_read = Some((depth, read));
             }
