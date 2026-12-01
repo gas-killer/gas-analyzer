@@ -137,7 +137,8 @@ pub fn authorizations_hash(authorizations: &[Authorization]) -> B256 {
 
 /// The root frame's leaf: the single-transition digest for the `msg.value` the tree settles
 /// with, led by `TRANSITION_DIGEST_VERSION`, with the chain id after the transition index and the
-/// inputs commitment after the selector. A zero value keeps the seven-word encoding, as solidity-sdk v0.3.0's
+/// inputs commitment after the selector. A zero value uses the no-value encoding and any other
+/// value the same encoding with `value` appended, as solidity-sdk v0.3.0's
 /// `NestedFrames.rootLeaf` (through `TransitionDigest`) does.
 pub fn root_leaf(
     transition_index: U256,

@@ -1308,6 +1308,135 @@ pub struct EncodePhaseTimings {
     pub revm_estimate: Duration,
 }
 
+/// What a signed transition commits about the call it was traced from: the preimage of
+/// solidity-sdk's `TransitionDigest.inputsHash`, plus the selector and `msg.value` the digest
+/// binds beside it. A challenger re-executes a disputed transition from exactly these.
+///
+/// Only this crate constructs one, so the field set may grow.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TracedInputs {
+    /// The request's sender (`from`).
+    pub caller: Address,
+    /// `keccak256` of the request's calldata.
+    pub calldata_hash: B256,
+    /// The call's `targetFunction`: its calldata's first four bytes, or zero for shorter
+    /// calldata ([`gas_analyzer_core::nested::root_selector`]).
+    pub selector: FixedBytes<4>,
+    /// The `msg.value` the call was traced with.
+    pub value: U256,
+    /// The block whose state the call was traced against, by number and by the hash it was
+    /// traced at.
+    pub anchor_block_number: u64,
+    pub anchor_block_hash: B256,
+    /// The transaction gas limit the call was traced under, never zero; see
+    /// [`call_to_encoded_state_updates_with_evmsketch_profiled`] for how it is resolved. It is set
+    /// on the traced request, so the node can't substitute its own default for it.
+    pub gas_limit: u64,
+    /// The block gas limit the call was traced under: the profile's pinned override, or zero for
+    /// the anchor block's own, which its hash already fixes.
+    pub block_gas_limit: u64,
+    /// The request's EIP-7702 authorization list, in signed order.
+    pub authorizations: Vec<gas_analyzer_core::nested::Authorization>,
+}
+
+impl TracedInputs {
+    /// The commitment the quorum signs, `TransitionDigest.inputsHash`. It omits some request
+    /// fields the trace can depend on; see [`gas_analyzer_core::nested::inputs_hash`].
+    pub fn inputs_hash(&self) -> B256 {
+        gas_analyzer_core::nested::inputs_hash(
+            self.caller,
+            self.anchor_block_number,
+            self.anchor_block_hash,
+            self.calldata_hash,
+            self.gas_limit,
+            self.block_gas_limit,
+            gas_analyzer_core::nested::authorizations_hash(&self.authorizations),
+        )
+    }
+}
+
+/// Resolve what a signed transition commits about `tx_request`, and pin the request's gas to it.
+/// See [`call_to_encoded_state_updates_with_evmsketch_profiled`] for the rules.
+async fn resolve_traced_inputs(
+    cache: &EvmSketchExecutorCache,
+    rpc_url: &str,
+    provider: &RootProvider<Ethereum>,
+    tx_request: &mut TransactionRequest,
+    block_number: u64,
+    profile: SimProfile,
+) -> Result<TracedInputs> {
+    let caller = tx_request.from.ok_or_else(|| {
+        anyhow!("a signed transition commits to its caller; the request must set 'from'")
+    })?;
+    let calldata: &[u8] = tx_request
+        .input
+        .input()
+        .map(|b| b.as_ref())
+        .unwrap_or_default();
+    let calldata_hash = keccak256(calldata);
+    let selector = gas_analyzer_core::nested::root_selector(calldata);
+    let authorizations = tx_request
+        .authorization_list
+        .iter()
+        .flatten()
+        .map(|auth| gas_analyzer_core::nested::Authorization {
+            chainId: auth.chain_id,
+            delegate: auth.address,
+            nonce: auth.nonce,
+            yParity: auth.y_parity(),
+            r: auth.r(),
+            s: auth.s(),
+        })
+        .collect();
+    let anchor = provider
+        .get_block_by_number(BlockNumberOrTag::Number(block_number))
+        .await
+        .with_context(|| format!("fetching anchor block {block_number}"))?
+        .ok_or_else(|| anyhow!("anchor block {block_number} not found"))?
+        .header;
+    let gas_limit = match profile.tx_gas_limit_override() {
+        // A pinned profile limit (Unbounded) deliberately lifts the chain's caps.
+        Some(gas) => gas,
+        None => {
+            let chain_id = cache.chain_id(rpc_url).await?;
+            let (_, hardforks) = chain_id_to_genesis_and_spec(chain_id).with_context(|| {
+                format!("no fork schedule for chain {chain_id} to bound a transaction's gas by")
+            })?;
+            let spec = alloy_evm::spec_by_timestamp_and_block_number(
+                &hardforks,
+                anchor.timestamp,
+                anchor.number,
+            );
+            // The most one transaction may use at the anchor block: its gas limit, and EIP-7825's
+            // cap where active.
+            let cap = gas_analyzer_estimator::effective_tx_gas_limit(anchor.gas_limit, spec);
+            match tx_request.gas {
+                // The chain could never run it, and the node would clamp or refuse it: refuse it
+                // rather than commit a limit the trace didn't run under.
+                Some(gas) if gas > cap => bail!(
+                    "request gas {gas} exceeds the {cap} one transaction may use at block \
+                     {block_number}; a signed transition commits the gas its trace ran under"
+                ),
+                Some(gas) => gas,
+                None => cap,
+            }
+        }
+    };
+    tx_request.gas = Some(gas_limit);
+    Ok(TracedInputs {
+        caller,
+        calldata_hash,
+        selector,
+        value: tx_request.value.unwrap_or_default(),
+        anchor_block_number: block_number,
+        anchor_block_hash: anchor.hash,
+        gas_limit,
+        block_gas_limit: profile.block_gas_limit_override().unwrap_or_default(),
+        authorizations,
+    })
+}
+
 /// What an encode run extracted for one call.
 ///
 /// Only this crate constructs one, so the field set may grow.
@@ -1330,6 +1459,15 @@ pub struct EncodedStateUpdates {
     pub executor_cache_hit: bool,
     /// What each phase of this run cost.
     pub timings: EncodePhaseTimings,
+    /// The call's traced inputs, which the signed digest commits to.
+    pub inputs: TracedInputs,
+}
+
+impl EncodedStateUpdates {
+    /// The call's [`TracedInputs::inputs_hash`], for `verifyAndUpdate`.
+    pub fn inputs_hash(&self) -> B256 {
+        self.inputs.inputs_hash()
+    }
 }
 
 /// Compute encoded state updates and gas estimate for a transaction call using EvmSketch.
@@ -1401,6 +1539,19 @@ pub async fn call_to_encoded_state_updates_with_evmsketch_mode(
 /// The node serving `debug_traceCall` must have its execution cap lifted
 /// (`anvil --disable-block-gas-limit`, `geth --rpc.gascap=0`); otherwise heavy calls OOG inside the
 /// tracer and extraction fails.
+///
+/// The returned [`TracedInputs`] are what the signed digest commits to, and the trace is pinned
+/// to them:
+/// - `block_number` is resolved to its hash once, and everything is traced and read at that hash,
+///   so a reorg can't leave the commitment naming a block the trace never ran on.
+/// - The request must name its sender (`from`): it is the caller the commitment binds.
+/// - Its gas is resolved and set on the request: the profile's pinned limit, else the request's
+///   own `gas`, else the most one transaction may use at the anchor block (its gas limit, capped
+///   by EIP-7825 where active). Under the chain's own limits, request gas above that is refused,
+///   as is a chain with no known fork schedule to bound it by.
+/// - The trace node must not clamp the committed limit: its gas cap (`--rpc.gascap` on geth and
+///   reth) must be at least [`TracedInputs::gas_limit`], or lifted. A node that clamps silently
+///   traces under less gas than is committed.
 #[tracing::instrument(name = "evmsketch.encode", skip_all, fields(block_number, encoding = ?encoding, profile = ?profile, extraction = tracing::field::Empty, state_update_count = tracing::field::Empty))]
 pub async fn call_to_encoded_state_updates_with_evmsketch_profiled(
     cache: &EvmSketchExecutorCache,
@@ -1410,6 +1561,7 @@ pub async fn call_to_encoded_state_updates_with_evmsketch_profiled(
     encoding: StateEncoding,
     profile: SimProfile,
 ) -> Result<EncodedStateUpdates> {
+    let mut tx_request = tx_request;
     let rpc_url = rpc_url.as_ref();
     let provider = cache.get_or_create_trace_provider(rpc_url)?;
 
@@ -1421,11 +1573,19 @@ pub async fn call_to_encoded_state_updates_with_evmsketch_profiled(
         })
         .ok_or_else(|| anyhow!("Transaction must have a 'to' address"))?;
 
-    let caller_address = tx_request.from.unwrap_or_default();
-    // The call's `msg.value`, kept for the gas estimate below: `tx_request` is consumed by
-    // extraction, and a payload whose updates spend or check that ETH reverts if it is replayed
-    // without it.
-    let tx_value = tx_request.value.unwrap_or_default();
+    let inputs = resolve_traced_inputs(
+        cache,
+        rpc_url,
+        &provider,
+        &mut tx_request,
+        block_number,
+        profile,
+    )
+    .await?;
+    let caller_address = inputs.caller;
+    // The call's `msg.value`, kept for the gas estimate below: a payload whose updates spend or
+    // check that ETH reverts if it is replayed without it.
+    let tx_value = inputs.value;
     let sets_code = sets_code(&tx_request);
     let authorities = authorities(&tx_request);
 
@@ -1442,7 +1602,7 @@ pub async fn call_to_encoded_state_updates_with_evmsketch_profiled(
         }
     }
 
-    let block_id = BlockId::Number(BlockNumberOrTag::Number(block_number));
+    let block_id = BlockId::from(inputs.anchor_block_hash);
 
     // Extract the state updates (hybrid prestate/struct-log path) and build the executor
     // concurrently — they are independent, so on a cache miss this hides the executor build behind
@@ -1458,7 +1618,7 @@ pub async fn call_to_encoded_state_updates_with_evmsketch_profiled(
             encoding,
             profile,
         ),
-        cache.get_or_build_timed(rpc_url, block_number),
+        cache.get_or_build_at_hash_timed(rpc_url, block_number, inputs.anchor_block_hash),
     )?;
     let Extracted {
         mut state_updates,
@@ -1541,6 +1701,7 @@ pub async fn call_to_encoded_state_updates_with_evmsketch_profiled(
             prefetch: estimate.prefetch,
             revm_estimate: estimate.execute,
         },
+        inputs,
     })
 }
 
@@ -2034,43 +2195,14 @@ pub struct EncodedFrameTree {
     pub extraction: Extraction,
     pub executor_cache_hit: bool,
     pub timings: EncodePhaseTimings,
-    /// The traced request's sender, `keccak256` of its calldata, and the block whose state it
-    /// was traced against, by number and by the hash it was traced at: with the gas limits and
-    /// authorizations below, what [`Self::inputs_hash`] commits to.
-    pub root_caller: Address,
-    pub root_calldata_hash: B256,
-    pub anchor_block_number: u64,
-    pub anchor_block_hash: B256,
-    /// The traced call's `targetFunction`: its calldata's first four bytes, or zero for shorter
-    /// calldata ([`gas_analyzer_core::nested::root_selector`]).
-    pub root_selector: FixedBytes<4>,
-    /// The `msg.value` the call was traced with, which the root leaf binds.
-    pub root_value: U256,
-    /// The transaction gas limit the call was traced under, never zero: the profile's pinned
-    /// override, else the request's own `gas`, else the anchor block's gas limit capped by
-    /// EIP-7825 where active. It is set on the traced request, so the node can't substitute its
-    /// own default (geth's `rpc.gascap`, anvil's block limit) for the one committed.
-    pub gas_limit: u64,
-    /// The block gas limit the call was traced under: the profile's pinned override, or zero for
-    /// the anchor block's own, which its hash already fixes.
-    pub block_gas_limit: u64,
-    /// The request's EIP-7702 authorization list, in signed order.
-    pub authorizations: Vec<gas_analyzer_core::nested::Authorization>,
+    /// The root call's traced inputs, which the root leaf commits to.
+    pub inputs: TracedInputs,
 }
 
 impl EncodedFrameTree {
-    /// The commitment to the inputs this tree was traced from, as the quorum signs it. It omits
-    /// some request fields the trace can depend on; see [`gas_analyzer_core::nested::inputs_hash`].
+    /// The root call's [`TracedInputs::inputs_hash`].
     pub fn inputs_hash(&self) -> B256 {
-        gas_analyzer_core::nested::inputs_hash(
-            self.root_caller,
-            self.anchor_block_number,
-            self.anchor_block_hash,
-            self.root_calldata_hash,
-            self.gas_limit,
-            self.block_gas_limit,
-            gas_analyzer_core::nested::authorizations_hash(&self.authorizations),
-        )
+        self.inputs.inputs_hash()
     }
 
     /// Hash and package the tree for `verifyAndUpdateTree`, binding the traced call's selector,
@@ -2083,9 +2215,9 @@ impl EncodedFrameTree {
     ) -> Result<gas_analyzer_core::nested::EncodedTree> {
         gas_analyzer_core::nested::encode_frame_tree(
             &self.frames,
-            self.root_selector,
+            self.inputs.selector,
             self.inputs_hash(),
-            self.root_value,
+            self.inputs.value,
             chain_id,
             expiry_block,
         )
@@ -2095,16 +2227,9 @@ impl EncodedFrameTree {
 /// Like [`call_to_encoded_state_updates_with_evmsketch_profiled`], but a `CALL` into another
 /// SDK consumer that shares the root's registry becomes its own frame.
 ///
-/// `block_number` is resolved to its hash once, and everything is traced and read at that hash,
-/// so a reorg can't leave the signed inputs commitment naming a block the trace never ran on.
-/// The request must name its sender (`from`): it is the caller the commitment binds. A request
-/// without `gas` is traced under the anchor block's gas limit, capped by EIP-7825 where active,
-/// and that limit is what the tree commits; one whose `gas` exceeds that cap is refused.
-///
-/// The trace node must not clamp the committed limit: its gas cap (`--rpc.gascap` on geth and
-/// reth) must be at least [`EncodedFrameTree::gas_limit`], or lifted (`--rpc.gascap=0`), as the
-/// Unbounded profile already requires. A node that clamps silently traces under less gas than
-/// the tree commits.
+/// The root call's inputs are resolved, and the trace pinned to them, exactly as there: at the
+/// anchor block's hash, from a required `from`, under a resolved gas limit the trace node must
+/// not clamp.
 ///
 /// Whether a callee can be nested is read at the anchor block, the state the call is traced
 /// against, so every operator answers the same way. A read that reverts means the callee is not
@@ -2140,75 +2265,21 @@ pub async fn call_to_frame_tree_with_evmsketch(
             TxKind::Create => None,
         })
         .ok_or_else(|| anyhow!("Transaction must have a 'to' address"))?;
-    let caller_address = tx_request.from.ok_or_else(|| {
-        anyhow!("a frame tree commits to its caller; the request must set 'from'")
-    })?;
-    let tx_value = tx_request.value.unwrap_or_default();
-    let calldata: &[u8] = tx_request
-        .input
-        .input()
-        .map(|b| b.as_ref())
-        .unwrap_or_default();
-    let root_calldata_hash = keccak256(calldata);
-    let root_selector = gas_analyzer_core::nested::root_selector(calldata);
+    let inputs = resolve_traced_inputs(
+        cache,
+        rpc_url,
+        &provider,
+        &mut tx_request,
+        block_number,
+        profile,
+    )
+    .await?;
+    let caller_address = inputs.caller;
+    let tx_value = inputs.value;
+    let anchor_block_hash = inputs.anchor_block_hash;
+    let block = BlockId::from(anchor_block_hash);
     let sets_code = sets_code(&tx_request);
     let authorities = authorities(&tx_request);
-    let block_gas_limit = profile.block_gas_limit_override().unwrap_or_default();
-    let authorizations: Vec<gas_analyzer_core::nested::Authorization> = tx_request
-        .authorization_list
-        .iter()
-        .flatten()
-        .map(|auth| gas_analyzer_core::nested::Authorization {
-            chainId: auth.chain_id,
-            delegate: auth.address,
-            nonce: auth.nonce,
-            yParity: auth.y_parity(),
-            r: auth.r(),
-            s: auth.s(),
-        })
-        .collect();
-    let anchor = provider
-        .get_block_by_number(BlockNumberOrTag::Number(block_number))
-        .await
-        .with_context(|| format!("fetching anchor block {block_number}"))?
-        .ok_or_else(|| anyhow!("anchor block {block_number} not found"))?
-        .header;
-    let anchor_block_hash = anchor.hash;
-    let block = BlockId::from(anchor_block_hash);
-    // Left unset, the node would pick the call's gas itself, and a replay under the chain's own
-    // limits could run out where the trace didn't. Resolve it here and trace under what's signed.
-    let gas_limit = match profile.tx_gas_limit_override() {
-        // A pinned profile limit (Unbounded) deliberately lifts the chain's caps.
-        Some(gas) => gas,
-        None => {
-            let chain_id = cache.chain_id(rpc_url).await?;
-            let spec = chain_id_to_genesis_and_spec(chain_id)
-                .map(|(_, hardforks)| {
-                    alloy_evm::spec_by_timestamp_and_block_number(
-                        &hardforks,
-                        anchor.timestamp,
-                        anchor.number,
-                    )
-                })
-                .unwrap_or_default();
-            match tx_request.gas {
-                // Over EIP-7825's cap the node would clamp or refuse it, and the chain could
-                // never run it: refuse it rather than commit a limit the trace didn't run under.
-                Some(gas) => {
-                    let cap = gas_analyzer_estimator::effective_tx_gas_limit(gas, spec);
-                    if gas > cap {
-                        bail!(
-                            "request gas {gas} exceeds the per-transaction cap {cap} at block \
-                             {block_number}; a frame tree commits the gas its trace ran under"
-                        );
-                    }
-                    gas
-                }
-                None => gas_analyzer_estimator::effective_tx_gas_limit(anchor.gas_limit, spec),
-            }
-        }
-    };
-    tx_request.gas = Some(gas_limit);
 
     let mut trace_fetch = Duration::ZERO;
     let mut extraction = Extraction::StructLog;
@@ -2255,15 +2326,7 @@ pub async fn call_to_frame_tree_with_evmsketch(
                     prefetch: estimate.prefetch,
                     revm_estimate: estimate.execute,
                 },
-                root_caller: caller_address,
-                root_calldata_hash,
-                anchor_block_number: block_number,
-                anchor_block_hash,
-                root_selector,
-                root_value: tx_value,
-                gas_limit,
-                block_gas_limit,
-                authorizations,
+                inputs: inputs.clone(),
             });
         }
     }
@@ -2348,15 +2411,7 @@ pub async fn call_to_frame_tree_with_evmsketch(
             prefetch,
             revm_estimate,
         },
-        root_caller: caller_address,
-        root_calldata_hash,
-        anchor_block_number: block_number,
-        anchor_block_hash,
-        root_selector,
-        root_value: tx_value,
-        gas_limit,
-        block_gas_limit,
-        authorizations,
+        inputs,
     })
 }
 
@@ -3561,16 +3616,16 @@ mod tests {
             );
 
             assert_eq!(
-                tree.root_selector,
+                tree.inputs.selector,
                 FixedBytes::from([0x9c, 0x6e, 0xfc, 0x5a])
             );
             let anchor = anvil
                 .provider()
-                .get_block_by_number(tree.anchor_block_number.into())
+                .get_block_by_number(tree.inputs.anchor_block_number.into())
                 .await
                 .expect("anchor block")
                 .expect("anchor block exists");
-            assert_eq!(tree.anchor_block_hash, anchor.header.hash);
+            assert_eq!(tree.inputs.anchor_block_hash, anchor.header.hash);
             let encoded = tree
                 .encode(SEPOLIA_CHAIN_ID, 1_000)
                 .expect("encodable tree");
@@ -3714,16 +3769,16 @@ mod tests {
 
             // Chain: the request's own gas, the block's own limit, no authorizations.
             let chain_tree = tree_under(request.clone(), SimProfile::Chain).await;
-            assert_eq!(chain_tree.gas_limit, 3_000_000);
-            assert_eq!(chain_tree.block_gas_limit, 0);
-            assert!(chain_tree.authorizations.is_empty());
+            assert_eq!(chain_tree.inputs.gas_limit, 3_000_000);
+            assert_eq!(chain_tree.inputs.block_gas_limit, 0);
+            assert!(chain_tree.inputs.authorizations.is_empty());
             assert_eq!(
                 chain_tree.inputs_hash(),
                 inputs_hash(
-                    chain_tree.root_caller,
+                    chain_tree.inputs.caller,
                     block,
-                    chain_tree.anchor_block_hash,
-                    chain_tree.root_calldata_hash,
+                    chain_tree.inputs.anchor_block_hash,
+                    chain_tree.inputs.calldata_hash,
                     3_000_000,
                     0,
                     B256::ZERO,
@@ -3743,8 +3798,11 @@ mod tests {
             let mut ungassed = request.clone();
             ungassed.gas = None;
             let ungassed_tree = tree_under(ungassed, SimProfile::Chain).await;
-            assert_eq!(ungassed_tree.gas_limit, anchor_gas_limit.min(1 << 24));
-            assert_ne!(ungassed_tree.gas_limit, 0);
+            assert_eq!(
+                ungassed_tree.inputs.gas_limit,
+                anchor_gas_limit.min(1 << 24)
+            );
+            assert_ne!(ungassed_tree.inputs.gas_limit, 0);
             assert_ne!(ungassed_tree.inputs_hash(), chain_tree.inputs_hash());
 
             // Chain refuses request gas over EIP-7825's cap (Sepolia is past Osaka): the node
@@ -3764,16 +3822,19 @@ mod tests {
             let Err(err) = refused else {
                 panic!("over-cap request gas is refused under Chain");
             };
-            assert!(err.to_string().contains("per-transaction cap"), "{err}");
+            assert!(err.to_string().contains("one transaction may use"), "{err}");
 
             // Unbounded pins its own limits, so the same request is fine there.
             let lifted_tree = tree_under(overgassed, SimProfile::Unbounded).await;
-            assert_eq!(lifted_tree.gas_limit, UNBOUNDED_TX_GAS_LIMIT);
+            assert_eq!(lifted_tree.inputs.gas_limit, UNBOUNDED_TX_GAS_LIMIT);
 
             // Unbounded: the pinned limits replace the request's gas.
             let unbounded_tree = tree_under(request.clone(), SimProfile::Unbounded).await;
-            assert_eq!(unbounded_tree.gas_limit, UNBOUNDED_TX_GAS_LIMIT);
-            assert_eq!(unbounded_tree.block_gas_limit, UNBOUNDED_BLOCK_GAS_LIMIT);
+            assert_eq!(unbounded_tree.inputs.gas_limit, UNBOUNDED_TX_GAS_LIMIT);
+            assert_eq!(
+                unbounded_tree.inputs.block_gas_limit,
+                UNBOUNDED_BLOCK_GAS_LIMIT
+            );
             assert_eq!(unbounded_tree.frames.len(), chain_tree.frames.len());
             assert_ne!(unbounded_tree.inputs_hash(), chain_tree.inputs_hash());
 
@@ -3807,15 +3868,15 @@ mod tests {
                     s: a.s(),
                 })
                 .collect();
-            assert_eq!(delegated_tree.authorizations, expected);
-            assert_eq!(delegated_tree.gas_limit, 3_000_000);
+            assert_eq!(delegated_tree.inputs.authorizations, expected);
+            assert_eq!(delegated_tree.inputs.gas_limit, 3_000_000);
             assert_eq!(
                 delegated_tree.inputs_hash(),
                 inputs_hash(
-                    delegated_tree.root_caller,
+                    delegated_tree.inputs.caller,
                     block,
-                    delegated_tree.anchor_block_hash,
-                    delegated_tree.root_calldata_hash,
+                    delegated_tree.inputs.anchor_block_hash,
+                    delegated_tree.inputs.calldata_hash,
                     3_000_000,
                     0,
                     authorizations_hash(&expected),
@@ -3834,7 +3895,7 @@ mod tests {
                     .encode(SEPOLIA_CHAIN_ID, 1_000)
                     .expect("encodable tree");
                 assert_eq!(encoded.inputs_hash, tree.inputs_hash());
-                assert_eq!(tree.root_value, U256::ZERO, "traced with no value");
+                assert_eq!(tree.inputs.value, U256::ZERO, "traced with no value");
             }
         }
 
@@ -4839,6 +4900,86 @@ mod tests {
                 "Store(0, value) and the backing self-call"
             );
             assert!(encoded.gas_estimate > 0, "the payload is priced");
+        }
+
+        /// The flat path commits the inputs it traced exactly as a frame tree does: the caller,
+        /// calldata, value, anchor hash and resolved gas, and refuses what it can't commit.
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "spawns a local anvil; requires foundry on PATH"]
+        async fn test_flat_encode_commits_its_traced_inputs() {
+            let anvil = spawn_as_sepolia().await;
+            let provider = anvil.provider();
+            let consumer = address!("0x0000000000000000000000000000000000001007");
+            set_code(&provider, consumer, backed_deposit_code()).await;
+            let block = provider.get_block_number().await.expect("block number");
+            let anchor = provider
+                .get_block_by_number(BlockNumberOrTag::Number(block))
+                .await
+                .expect("anchor block")
+                .expect("anchor block exists")
+                .header;
+            let cache = EvmSketchExecutorCache::new(4);
+            let value = U256::from(10u64).pow(U256::from(16u64)); // 0.01 ETH
+            let encode = |request: TransactionRequest| {
+                call_to_encoded_state_updates_with_evmsketch_profiled(
+                    &cache,
+                    &anvil.url,
+                    request,
+                    block,
+                    StateEncoding::Legacy,
+                    SimProfile::Chain,
+                )
+            };
+
+            let gassed = encode(call_request(consumer).value(value))
+                .await
+                .expect("encode");
+            let inputs = &gassed.inputs;
+            assert_eq!(
+                inputs.caller,
+                address!("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266")
+            );
+            assert_eq!(inputs.calldata_hash, keccak256([]));
+            assert_eq!(inputs.selector, FixedBytes::ZERO);
+            assert_eq!(inputs.value, value);
+            assert_eq!(inputs.anchor_block_number, block);
+            assert_eq!(inputs.anchor_block_hash, anchor.hash);
+            assert_eq!(inputs.gas_limit, 3_000_000);
+            assert_eq!(inputs.block_gas_limit, 0);
+            assert_eq!(
+                gassed.inputs_hash(),
+                gas_analyzer_core::nested::inputs_hash(
+                    inputs.caller,
+                    block,
+                    anchor.hash,
+                    keccak256([]),
+                    3_000_000,
+                    0,
+                    B256::ZERO,
+                )
+            );
+
+            // No request gas: the most one transaction may use at the anchor, never the node's
+            // own default.
+            let mut ungassed = call_request(consumer).value(value);
+            ungassed.gas = None;
+            let ungassed = encode(ungassed).await.expect("encode");
+            assert_eq!(ungassed.inputs.gas_limit, anchor.gas_limit.min(1 << 24));
+
+            // Over EIP-7825's cap (Sepolia is past Osaka): refused.
+            let over = call_request(consumer).value(value).gas_limit((1 << 24) + 1);
+            let Err(err) = encode(over).await else {
+                panic!("over-cap request gas is refused");
+            };
+            assert!(err.to_string().contains("one transaction may use"), "{err}");
+
+            // No sender: refused, since the commitment binds it.
+            let mut anonymous = call_request(consumer).value(value);
+            anonymous.from = None;
+            let Err(err) = encode(anonymous).await else {
+                panic!("a request without 'from' is refused");
+            };
+            assert!(err.to_string().contains("must set 'from'"), "{err}");
         }
 
         /// As [`test_estimate_replays_with_the_calls_value`], through the frame-tree entry point.
