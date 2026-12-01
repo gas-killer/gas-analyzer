@@ -71,6 +71,13 @@ fn sha256(data: &[u8]) -> B256 {
     B256::from_slice(&Sha256::digest(data))
 }
 
+/// First word of every single-transition digest, solidity-sdk v0.3.0's
+/// `TransitionDigest.VERSION`: `keccak256("gas-killer/transition-digest/v0.3.0")`. It keeps these
+/// digests apart from every earlier encoding: without it, the six-word no-value head is as long as
+/// v0.2.0's with-value head, and the two could be byte-identical.
+pub const TRANSITION_DIGEST_VERSION: B256 =
+    b256!("0x759240d1f4b5ca8d389d48ae09f09f59bf07e4fe7c14e2e8b5b74d5e5796d7d4");
+
 /// The commitment to a transition's traced inputs that the quorum signs inside the digest:
 /// `keccak256(abi.encode(caller, anchorBlockNumber, anchorBlockHash, keccak256(calldata)))`, as
 /// solidity-sdk v0.3.0's `TransitionDigest.inputsHash`. It lets a wrong transition be re-executed
@@ -85,8 +92,8 @@ pub fn inputs_hash(
 }
 
 /// The root frame's leaf: the single-transition digest for the `msg.value` the tree settles
-/// with, with the chain id after the transition index and the inputs commitment after the
-/// selector. A zero value keeps the six-field encoding, as solidity-sdk v0.3.0's
+/// with, led by `TRANSITION_DIGEST_VERSION`, with the chain id after the transition index and the
+/// inputs commitment after the selector. A zero value keeps the seven-word encoding, as solidity-sdk v0.3.0's
 /// `NestedFrames.rootLeaf` (through `TransitionDigest`) does.
 pub fn root_leaf(
     transition_index: U256,
@@ -101,6 +108,7 @@ pub fn root_leaf(
     if value.is_zero() {
         return sha256(
             &(
+                TRANSITION_DIGEST_VERSION,
                 transition_index,
                 chain_id,
                 target,
@@ -113,6 +121,7 @@ pub fn root_leaf(
     }
     sha256(
         &(
+            TRANSITION_DIGEST_VERSION,
             transition_index,
             chain_id,
             target,
@@ -1685,11 +1694,11 @@ mod tests {
         };
         assert_eq!(
             leaf(U256::ZERO),
-            b256!("0x008de1c56e61ccc427e6156adec93526e565ec0703a195935c019b5819d9434f")
+            b256!("0x04fb7ada9fc6f403beaee982f0568744c66d954395a4c0f6bc8bb9a64f798145")
         );
         assert_eq!(
             leaf(U256::from(5)),
-            b256!("0x5801f9331a13300e1092de6c9353df3e52ed1e8936674fad93dc7bd7a91c0bc2")
+            b256!("0xef4f22b13bfad251e1fce7349f499c83377ed2b326e9903eab9d20b1f5fecfac")
         );
     }
 
