@@ -3470,6 +3470,143 @@ mod tests {
             let _ = chain.registry;
         }
 
+        /// The inputs hash commits to everything the trace ran under, not just caller, anchor
+        /// and calldata: the request's own gas under `Chain`, the profile's pinned limits under
+        /// `Unbounded` (whatever gas the request set), and the request's EIP-7702
+        /// authorizations, field for field and in signed order.
+        #[tokio::test(flavor = "multi_thread")]
+        #[ignore = "spawns a local anvil; run with --ignored"]
+        async fn test_frame_tree_commits_its_trace_environment() {
+            use alloy::eips::eip7702::Authorization as Eip7702Authorization;
+            use alloy_signer::SignerSync;
+            use gas_analyzer_core::nested::{Authorization, authorizations_hash, inputs_hash};
+            use gas_analyzer_core::sim_profile::{
+                UNBOUNDED_BLOCK_GAS_LIMIT, UNBOUNDED_TX_GAS_LIMIT,
+            };
+
+            let anvil = spawn_as_sepolia_with(&["--disable-block-gas-limit"]).await;
+            let chain = deploy_chain(&anvil.provider(), 5, None).await;
+            let block = anvil
+                .provider()
+                .get_block_number()
+                .await
+                .expect("block number");
+            let cache = EvmSketchExecutorCache::new(1);
+            let tree_under = |request: TransactionRequest, profile: SimProfile| {
+                let (cache, url) = (&cache, anvil.url.clone());
+                async move {
+                    call_to_frame_tree_with_evmsketch(
+                        cache,
+                        url,
+                        request,
+                        block,
+                        StateEncoding::Canonical,
+                        profile,
+                        &FREE_NESTING,
+                    )
+                    .await
+                    .expect("frame tree")
+                }
+            };
+            let request = process_request(chain.router, 5);
+            assert_eq!(
+                request.gas,
+                Some(3_000_000),
+                "call_request sets a gas limit"
+            );
+
+            // Chain: the request's own gas, the block's own limit, no authorizations.
+            let chain_tree = tree_under(request.clone(), SimProfile::Chain).await;
+            assert_eq!(chain_tree.gas_limit, 3_000_000);
+            assert_eq!(chain_tree.block_gas_limit, 0);
+            assert!(chain_tree.authorizations.is_empty());
+            assert_eq!(
+                chain_tree.inputs_hash(),
+                inputs_hash(
+                    chain_tree.root_caller,
+                    block,
+                    chain_tree.anchor_block_hash,
+                    chain_tree.root_calldata_hash,
+                    3_000_000,
+                    0,
+                    B256::ZERO,
+                )
+            );
+
+            // Chain with no request gas commits zero: the chain's own limit.
+            let mut ungassed = request.clone();
+            ungassed.gas = None;
+            let ungassed_tree = tree_under(ungassed, SimProfile::Chain).await;
+            assert_eq!(ungassed_tree.gas_limit, 0);
+            assert_ne!(ungassed_tree.inputs_hash(), chain_tree.inputs_hash());
+
+            // Unbounded: the pinned limits replace the request's gas.
+            let unbounded_tree = tree_under(request.clone(), SimProfile::Unbounded).await;
+            assert_eq!(unbounded_tree.gas_limit, UNBOUNDED_TX_GAS_LIMIT);
+            assert_eq!(unbounded_tree.block_gas_limit, UNBOUNDED_BLOCK_GAS_LIMIT);
+            assert_eq!(unbounded_tree.frames.len(), chain_tree.frames.len());
+            assert_ne!(unbounded_tree.inputs_hash(), chain_tree.inputs_hash());
+
+            // EIP-7702: an authorization from an account the call never touches leaves the trace
+            // alone but is still committed, exactly as signed.
+            let signer = alloy_signer_local::PrivateKeySigner::from_bytes(&B256::repeat_byte(0x42))
+                .expect("signer");
+            let auths: Vec<_> = [7u64, 8]
+                .into_iter()
+                .map(|nonce| {
+                    let auth = Eip7702Authorization {
+                        chain_id: U256::from(SEPOLIA_CHAIN_ID),
+                        address: address!("0x00000000000000000000000000000000de1e6a7e"),
+                        nonce,
+                    };
+                    let sig = signer.sign_hash_sync(&auth.signature_hash()).expect("sign");
+                    auth.into_signed(sig)
+                })
+                .collect();
+            let mut delegating = request.clone();
+            delegating.authorization_list = Some(auths.clone());
+            let delegated_tree = tree_under(delegating, SimProfile::Chain).await;
+            let expected: Vec<Authorization> = auths
+                .iter()
+                .map(|a| Authorization {
+                    chainId: U256::from(SEPOLIA_CHAIN_ID),
+                    delegate: address!("0x00000000000000000000000000000000de1e6a7e"),
+                    nonce: a.nonce,
+                    yParity: a.y_parity(),
+                    r: a.r(),
+                    s: a.s(),
+                })
+                .collect();
+            assert_eq!(delegated_tree.authorizations, expected);
+            assert_eq!(delegated_tree.gas_limit, 3_000_000);
+            assert_eq!(
+                delegated_tree.inputs_hash(),
+                inputs_hash(
+                    delegated_tree.root_caller,
+                    block,
+                    delegated_tree.anchor_block_hash,
+                    delegated_tree.root_calldata_hash,
+                    3_000_000,
+                    0,
+                    authorizations_hash(&expected),
+                )
+            );
+            assert_ne!(delegated_tree.inputs_hash(), chain_tree.inputs_hash());
+
+            // Every variant still encodes into a settleable tree bound to its own commitment.
+            for tree in [
+                &chain_tree,
+                &ungassed_tree,
+                &unbounded_tree,
+                &delegated_tree,
+            ] {
+                let encoded = tree
+                    .encode(U256::ZERO, SEPOLIA_CHAIN_ID, 1_000)
+                    .expect("encodable tree");
+                assert_eq!(encoded.inputs_hash, tree.inputs_hash());
+            }
+        }
+
         /// A mined transaction's hash, for the historical (`debug_traceTransaction`) path.
         async fn send(provider: &RootProvider<Ethereum>, request: TransactionRequest) -> B256 {
             let to = match request.to {
