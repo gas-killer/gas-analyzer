@@ -377,10 +377,11 @@ impl EvmSketchExecutorCache {
     /// As [`Self::get_or_build_timed`], but the executor must be anchored at `block_hash`.
     ///
     /// Executors are cached by block number, so after a reorg a cached one can hold the orphaned
-    /// block's state. A cached executor at another hash is never served: a fresh one is built
-    /// outside the cache and replaces it only if it lands at `block_hash`. If it lands elsewhere
-    /// (`block_hash` was orphaned, or the block moved mid-build), the lookup fails and leaves the
-    /// cache as it was, so a stale lookup can't evict an executor a current one is using.
+    /// block's state. A cached executor at another hash is never served: a fresh one is built at
+    /// the block the node has now and replaces it, so lookups by number stop serving a block once
+    /// any lookup by hash has seen it orphaned. If the fresh build isn't at `block_hash` either
+    /// (`block_hash` was orphaned, or the block moved mid-build), the lookup fails; the cache then
+    /// holds the node's current block, never the orphaned one.
     pub async fn get_or_build_at_hash_timed(
         &self,
         rpc_url: &str,
@@ -405,6 +406,10 @@ impl EvmSketchExecutorCache {
             }
         }
         let exec = self.build_executor(rpc_url, block_number).await?;
+        self.inner
+            .lock()
+            .expect("executor cache mutex poisoned")
+            .put(key, Arc::clone(&exec));
         let built_at = exec.anchor_block_hash();
         if built_at != block_hash {
             bail!(
@@ -412,10 +417,6 @@ impl EvmSketchExecutorCache {
                  it was reorged out or moved while building its executor"
             );
         }
-        self.inner
-            .lock()
-            .expect("executor cache mutex poisoned")
-            .put(key, Arc::clone(&exec));
         Ok((
             exec,
             ExecutorLookup {
@@ -1310,7 +1311,8 @@ pub struct EncodePhaseTimings {
 
 /// What a signed transition commits about the call it was traced from: the preimage of
 /// solidity-sdk's `TransitionDigest.inputsHash`, plus the selector and `msg.value` the digest
-/// binds beside it. A challenger re-executes a disputed transition from exactly these.
+/// binds beside it, and the chain it ran on. A challenger re-executes a disputed transition from
+/// these, and `GasKillerSlasher` opens the commitment with them.
 ///
 /// Only this crate constructs one, so the field set may grow.
 #[non_exhaustive]
@@ -1318,16 +1320,19 @@ pub struct EncodePhaseTimings {
 pub struct TracedInputs {
     /// The request's sender (`from`).
     pub caller: Address,
-    /// `keccak256` of the request's calldata.
-    pub calldata_hash: B256,
+    /// The request's calldata, which opening the commitment needs in full; it commits to
+    /// [`Self::calldata_hash`].
+    pub calldata: Bytes,
     /// The call's `targetFunction`: its calldata's first four bytes, or zero for shorter
     /// calldata ([`gas_analyzer_core::nested::root_selector`]).
     pub selector: FixedBytes<4>,
     /// The `msg.value` the call was traced with.
     pub value: U256,
-    /// The block whose state the call was traced against, by number and by the hash it was
-    /// traced at.
+    /// The chain the call was traced on, which the signed leaves name.
+    pub chain_id: u64,
+    /// The number of the block whose state the call was traced against.
     pub anchor_block_number: u64,
+    /// The hash of that block, which the call was traced at.
     pub anchor_block_hash: B256,
     /// The transaction gas limit the call was traced under, never zero; see
     /// [`call_to_encoded_state_updates_with_evmsketch_profiled`] for how it is resolved. It is set
@@ -1341,6 +1346,11 @@ pub struct TracedInputs {
 }
 
 impl TracedInputs {
+    /// `keccak256` of the calldata, as the commitment binds it.
+    pub fn calldata_hash(&self) -> B256 {
+        keccak256(&self.calldata)
+    }
+
     /// The commitment the quorum signs, `TransitionDigest.inputsHash`. It omits some request
     /// fields the trace can depend on; see [`gas_analyzer_core::nested::inputs_hash`].
     pub fn inputs_hash(&self) -> B256 {
@@ -1348,7 +1358,7 @@ impl TracedInputs {
             self.caller,
             self.anchor_block_number,
             self.anchor_block_hash,
-            self.calldata_hash,
+            self.calldata_hash(),
             self.gas_limit,
             self.block_gas_limit,
             gas_analyzer_core::nested::authorizations_hash(&self.authorizations),
@@ -1369,13 +1379,9 @@ async fn resolve_traced_inputs(
     let caller = tx_request.from.ok_or_else(|| {
         anyhow!("a signed transition commits to its caller; the request must set 'from'")
     })?;
-    let calldata: &[u8] = tx_request
-        .input
-        .input()
-        .map(|b| b.as_ref())
-        .unwrap_or_default();
-    let calldata_hash = keccak256(calldata);
-    let selector = gas_analyzer_core::nested::root_selector(calldata);
+    let calldata = tx_request.input.input().cloned().unwrap_or_default();
+    let selector = gas_analyzer_core::nested::root_selector(&calldata);
+    let chain_id = cache.chain_id(rpc_url).await?;
     let authorizations = tx_request
         .authorization_list
         .iter()
@@ -1399,7 +1405,6 @@ async fn resolve_traced_inputs(
         // A pinned profile limit (Unbounded) deliberately lifts the chain's caps.
         Some(gas) => gas,
         None => {
-            let chain_id = cache.chain_id(rpc_url).await?;
             let (_, hardforks) = chain_id_to_genesis_and_spec(chain_id).with_context(|| {
                 format!("no fork schedule for chain {chain_id} to bound a transaction's gas by")
             })?;
@@ -1426,9 +1431,10 @@ async fn resolve_traced_inputs(
     tx_request.gas = Some(gas_limit);
     Ok(TracedInputs {
         caller,
-        calldata_hash,
+        calldata,
         selector,
         value: tx_request.value.unwrap_or_default(),
+        chain_id,
         anchor_block_number: block_number,
         anchor_block_hash: anchor.hash,
         gas_limit,
@@ -2205,20 +2211,16 @@ impl EncodedFrameTree {
         self.inputs.inputs_hash()
     }
 
-    /// Hash and package the tree for `verifyAndUpdateTree`, binding the traced call's selector,
-    /// `msg.value` and [`Self::inputs_hash`] into the root leaf, so none can disagree with the
-    /// trace.
-    pub fn encode(
-        &self,
-        chain_id: u64,
-        expiry_block: u64,
-    ) -> Result<gas_analyzer_core::nested::EncodedTree> {
+    /// Hash and package the tree for `verifyAndUpdateTree`, binding the traced call's chain,
+    /// selector, `msg.value` and [`Self::inputs_hash`] into the leaves, so none can disagree with
+    /// the trace.
+    pub fn encode(&self, expiry_block: u64) -> Result<gas_analyzer_core::nested::EncodedTree> {
         gas_analyzer_core::nested::encode_frame_tree(
             &self.frames,
             self.inputs.selector,
             self.inputs_hash(),
             self.inputs.value,
-            chain_id,
+            self.inputs.chain_id,
             expiry_block,
         )
     }
@@ -3626,9 +3628,7 @@ mod tests {
                 .expect("anchor block")
                 .expect("anchor block exists");
             assert_eq!(tree.inputs.anchor_block_hash, anchor.header.hash);
-            let encoded = tree
-                .encode(SEPOLIA_CHAIN_ID, 1_000)
-                .expect("encodable tree");
+            let encoded = tree.encode(1_000).expect("encodable tree");
             assert_eq!(encoded.inputs_hash, tree.inputs_hash());
             assert_eq!(encoded.leaves.len(), 4);
             assert_eq!(encoded.root_children.len(), 1);
@@ -3697,12 +3697,26 @@ mod tests {
             let canonical = hash_of(number).await;
             assert_ne!(canonical, orphaned, "the reorg replaced the block");
 
+            // A lookup by number alone can't tell: it still serves the orphaned executor...
+            let (by_number, _) = cache
+                .get_or_build_timed(&anvil.url, number)
+                .await
+                .expect("by number");
+            assert_eq!(by_number.anchor_block_hash(), orphaned);
+
             let (executor, after) = cache
                 .get_or_build_at_hash_timed(&anvil.url, number, canonical)
                 .await
                 .expect("rebuilt at the canonical block");
             assert!(!after.cache_hit, "the orphaned executor is not reused");
             assert_eq!(executor.anchor_block_hash(), canonical);
+            // ...until a lookup by hash has seen it orphaned and replaced it.
+            let (by_number, hit) = cache
+                .get_or_build_timed(&anvil.url, number)
+                .await
+                .expect("by number");
+            assert!(hit.cache_hit);
+            assert_eq!(by_number.anchor_block_hash(), canonical);
 
             let Err(err) = cache
                 .get_or_build_at_hash_timed(&anvil.url, number, orphaned)
@@ -3712,13 +3726,13 @@ mod tests {
             };
             assert!(err.to_string().contains("is not at"), "{err}");
 
-            // The stale lookup left the canonical executor cached.
+            // A stale lookup leaves the node's current block cached, never the orphaned one.
             let (cached, again) = cache
                 .get_or_build_at_hash_timed(&anvil.url, number, canonical)
                 .await
                 .expect("still cached");
-            assert!(again.cache_hit, "a stale lookup doesn't evict");
-            assert!(Arc::ptr_eq(&cached, &executor));
+            assert!(again.cache_hit, "the canonical block stays cached");
+            assert_eq!(cached.anchor_block_hash(), canonical);
         }
 
         /// The inputs hash commits to everything the trace ran under, not just caller, anchor
@@ -3778,7 +3792,7 @@ mod tests {
                     chain_tree.inputs.caller,
                     block,
                     chain_tree.inputs.anchor_block_hash,
-                    chain_tree.inputs.calldata_hash,
+                    chain_tree.inputs.calldata_hash(),
                     3_000_000,
                     0,
                     B256::ZERO,
@@ -3876,7 +3890,7 @@ mod tests {
                     delegated_tree.inputs.caller,
                     block,
                     delegated_tree.inputs.anchor_block_hash,
-                    delegated_tree.inputs.calldata_hash,
+                    delegated_tree.inputs.calldata_hash(),
                     3_000_000,
                     0,
                     authorizations_hash(&expected),
@@ -3891,9 +3905,7 @@ mod tests {
                 &unbounded_tree,
                 &delegated_tree,
             ] {
-                let encoded = tree
-                    .encode(SEPOLIA_CHAIN_ID, 1_000)
-                    .expect("encodable tree");
+                let encoded = tree.encode(1_000).expect("encodable tree");
                 assert_eq!(encoded.inputs_hash, tree.inputs_hash());
                 assert_eq!(tree.inputs.value, U256::ZERO, "traced with no value");
             }
@@ -4939,7 +4951,9 @@ mod tests {
                 inputs.caller,
                 address!("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266")
             );
-            assert_eq!(inputs.calldata_hash, keccak256([]));
+            assert_eq!(inputs.calldata, Bytes::new());
+            assert_eq!(inputs.calldata_hash(), keccak256([]));
+            assert_eq!(inputs.chain_id, SEPOLIA_CHAIN_ID);
             assert_eq!(inputs.selector, FixedBytes::ZERO);
             assert_eq!(inputs.value, value);
             assert_eq!(inputs.anchor_block_number, block);
