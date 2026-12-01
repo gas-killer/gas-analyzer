@@ -71,14 +71,29 @@ fn sha256(data: &[u8]) -> B256 {
     B256::from_slice(&Sha256::digest(data))
 }
 
+/// The commitment to a transition's traced inputs that the quorum signs inside the digest:
+/// `keccak256(abi.encode(caller, anchorBlockNumber, anchorBlockHash, keccak256(calldata)))`, as
+/// solidity-sdk v0.3.0's `TransitionDigest.inputsHash`. It lets a wrong transition be re-executed
+/// from its signed inputs and attributed to its signers.
+pub fn inputs_hash(
+    caller: Address,
+    block_number: u64,
+    block_hash: B256,
+    calldata_hash: B256,
+) -> B256 {
+    keccak256((caller, U256::from(block_number), block_hash, calldata_hash).abi_encode_params())
+}
+
 /// The root frame's leaf: the single-transition digest for the `msg.value` the tree settles
-/// with, with the chain id after the transition index. A zero value keeps the five-field
-/// encoding, as solidity-sdk v0.2.0's `NestedFrames.rootLeaf` does.
+/// with, with the chain id after the transition index and the inputs commitment after the
+/// selector. A zero value keeps the six-field encoding, as solidity-sdk v0.3.0's
+/// `NestedFrames.rootLeaf` (through `TransitionDigest`) does.
 pub fn root_leaf(
     transition_index: U256,
     chain_id: u64,
     target: Address,
     selector: FixedBytes<4>,
+    inputs_hash: B256,
     program: &Bytes,
     value: U256,
 ) -> B256 {
@@ -90,6 +105,7 @@ pub fn root_leaf(
                 chain_id,
                 target,
                 selector,
+                inputs_hash,
                 program.clone(),
             )
                 .abi_encode_params(),
@@ -101,6 +117,7 @@ pub fn root_leaf(
             chain_id,
             target,
             selector,
+            inputs_hash,
             program.clone(),
             value,
         )
@@ -1537,10 +1554,12 @@ pub struct EncodedTree {
 /// program), build the tree, then build witnesses bottom-up (a witness carries its children's).
 ///
 /// `root_value` is the `msg.value` the tree settles with. The trace can't supply it, which is why
-/// the root frame's own `value` is always zero.
+/// the root frame's own `value` is always zero. `root_inputs_hash` is the root call's
+/// [`inputs_hash`], which needs the anchor block's hash the trace doesn't carry either.
 pub fn encode_frame_tree(
     frames: &[FrameProgram],
     root_selector: FixedBytes<4>,
+    root_inputs_hash: B256,
     root_value: U256,
     chain_id: u64,
     expiry_block: u64,
@@ -1580,6 +1599,7 @@ pub fn encode_frame_tree(
                 chain_id,
                 frame.target,
                 root_selector,
+                root_inputs_hash,
                 &programs[0],
                 root_value,
             )
@@ -1649,7 +1669,7 @@ mod tests {
     const A11CE: Address = address!("0x00000000000000000000000000000000000a11ce");
     const B0B: Address = address!("0x0000000000000000000000000000000000000b0b");
 
-    /// Against solidity-sdk v0.2.0's `NestedFrames.rootLeaf` at chain id 1.
+    /// Against solidity-sdk v0.3.0's `NestedFrames.rootLeaf` at chain id 1.
     #[test]
     fn root_leaf_matches_solidity() {
         let leaf = |value| {
@@ -1658,17 +1678,32 @@ mod tests {
                 1,
                 A11CE,
                 FixedBytes::from([0x12, 0x34, 0x56, 0x78]),
+                keccak256("inputs"),
                 &bytes!("c0ffee"),
                 value,
             )
         };
         assert_eq!(
             leaf(U256::ZERO),
-            b256!("0x562537256ea398ca1c8f242715abcff06a6ea9d6f28669ff0ae5f61b2e19ba6c")
+            b256!("0x008de1c56e61ccc427e6156adec93526e565ec0703a195935c019b5819d9434f")
         );
         assert_eq!(
             leaf(U256::from(5)),
-            b256!("0x6156e09524b304a42cdb28f61833d32ae9cd019196bb907f05bf29d263fdc6fe")
+            b256!("0x5801f9331a13300e1092de6c9353df3e52ed1e8936674fad93dc7bd7a91c0bc2")
+        );
+    }
+
+    /// Against solidity-sdk v0.3.0's `TransitionDigest.inputsHash`.
+    #[test]
+    fn inputs_hash_matches_solidity() {
+        assert_eq!(
+            inputs_hash(
+                B0B,
+                1060,
+                keccak256("block"),
+                keccak256(bytes!("12345678c0ffee"))
+            ),
+            b256!("0x1e10d994d594b7b5587b81df264c7ba16bce037b679ea0804b33678fec4b3bd1")
         );
     }
 
@@ -3038,7 +3073,8 @@ mod tests {
             &[B, C],
         );
         let selector = FixedBytes::from([0xde, 0xad, 0xbe, 0xef]);
-        let encoded = encode_frame_tree(&tree.frames, selector, U256::ZERO, 1, 1060).unwrap();
+        let encoded =
+            encode_frame_tree(&tree.frames, selector, B256::ZERO, U256::ZERO, 1, 1060).unwrap();
 
         assert_eq!(encoded.leaves.len(), 4);
         assert_eq!(encoded.leaves[0], expiry_leaf(1, ROOT, 1060));
@@ -3059,6 +3095,7 @@ mod tests {
                 1,
                 ROOT,
                 selector,
+                B256::ZERO,
                 &encoded.programs[0],
                 U256::ZERO
             )
@@ -3100,12 +3137,21 @@ mod tests {
         let tree = split(root_calls(B, 0, 1_000_000, 100_000), &[B]);
         let selector = FixedBytes::from([0xde, 0xad, 0xbe, 0xef]);
         let value = U256::from(10).pow(U256::from(18));
-        let unvalued = encode_frame_tree(&tree.frames, selector, U256::ZERO, 1, 1060).unwrap();
-        let valued = encode_frame_tree(&tree.frames, selector, value, 1, 1060).unwrap();
+        let unvalued =
+            encode_frame_tree(&tree.frames, selector, B256::ZERO, U256::ZERO, 1, 1060).unwrap();
+        let valued = encode_frame_tree(&tree.frames, selector, B256::ZERO, value, 1, 1060).unwrap();
 
         assert_eq!(
             valued.frame_leaves[0],
-            root_leaf(U256::ZERO, 1, ROOT, selector, &valued.programs[0], value)
+            root_leaf(
+                U256::ZERO,
+                1,
+                ROOT,
+                selector,
+                B256::ZERO,
+                &valued.programs[0],
+                value
+            )
         );
         assert_ne!(valued.frame_leaves[0], unvalued.frame_leaves[0]);
         assert_ne!(valued.root, unvalued.root);
@@ -3118,12 +3164,28 @@ mod tests {
         let tree = split(root_calls(B, 0, 1_000_000, 100_000), &[B]);
         let selector = FixedBytes::from([0xde, 0xad, 0xbe, 0xef]);
         let encode = |chain_id| {
-            encode_frame_tree(&tree.frames, selector, U256::ZERO, chain_id, 1060).unwrap()
+            encode_frame_tree(
+                &tree.frames,
+                selector,
+                B256::ZERO,
+                U256::ZERO,
+                chain_id,
+                1060,
+            )
+            .unwrap()
         };
         let one = encode(1);
         assert_eq!(
             one.frame_leaves[0],
-            root_leaf(U256::ZERO, 1, ROOT, selector, &one.programs[0], U256::ZERO)
+            root_leaf(
+                U256::ZERO,
+                1,
+                ROOT,
+                selector,
+                B256::ZERO,
+                &one.programs[0],
+                U256::ZERO
+            )
         );
         assert!(verify(&one.root_proof, one.root, one.frame_leaves[0]));
         assert_ne!(encode(2).frame_leaves[0], one.frame_leaves[0]);
@@ -3133,6 +3195,16 @@ mod tests {
     fn encoding_rejects_a_frame_without_an_index() {
         let mut tree = split(root_calls(B, 0, 1_000_000, 100_000), &[B]);
         tree.frames[1].transition_index = None;
-        assert!(encode_frame_tree(&tree.frames, FixedBytes::ZERO, U256::ZERO, 1, 1060,).is_err());
+        assert!(
+            encode_frame_tree(
+                &tree.frames,
+                FixedBytes::ZERO,
+                B256::ZERO,
+                U256::ZERO,
+                1,
+                1060,
+            )
+            .is_err()
+        );
     }
 }
