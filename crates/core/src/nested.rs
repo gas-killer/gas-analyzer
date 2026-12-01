@@ -1605,6 +1605,16 @@ pub struct EncodedTree {
     pub inputs_hash: B256,
 }
 
+/// The `targetFunction` a call with `calldata` is signed under: its first four bytes, or zero for
+/// calldata shorter than four, exactly as `GasKillerSlasher.verifyInputs` derives it. Not the
+/// EVM's `msg.sig`, which would zero-pad a short prefix.
+pub fn root_selector(calldata: &[u8]) -> FixedBytes<4> {
+    match calldata.get(..4) {
+        Some(head) => FixedBytes::from_slice(head),
+        None => FixedBytes::ZERO,
+    }
+}
+
 /// Hash every frame bottom-up (a `NESTED` op names its child's leaf, and a leaf hashes its
 /// program), build the tree, then build witnesses bottom-up (a witness carries its children's).
 ///
@@ -1612,7 +1622,7 @@ pub struct EncodedTree {
 /// the root frame's own `value` is always zero. `root_inputs_hash` is the root call's
 /// [`inputs_hash`], which needs the anchor block's hash the trace doesn't carry either. It must
 /// commit to the caller, anchor block and calldata the frames were traced from, and
-/// `root_selector` must be that calldata's `msg.sig`: signers are slashable for a tree whose
+/// `root_selector` must be that calldata's [`root_selector`]: signers are slashable for a tree whose
 /// committed inputs don't reproduce it. evmsketch's `EncodedFrameTree::encode` passes both from
 /// the trace. Zero inputs are rejected, as v0.3.0 settlement rejects them.
 pub fn encode_frame_tree(
@@ -3269,6 +3279,23 @@ mod tests {
 
     /// A non-zero root inputs hash; settlement rejects a zero one.
     const INPUTS: B256 = B256::repeat_byte(0x11);
+
+    #[test]
+    fn root_selector_matches_the_slashers_rule() {
+        let selector = |data: &[u8]| root_selector(data).0;
+        assert_eq!(
+            selector(&[0x12, 0x34, 0x56, 0x78, 0x9a]),
+            [0x12, 0x34, 0x56, 0x78]
+        );
+        assert_eq!(
+            selector(&[0x12, 0x34, 0x56, 0x78]),
+            [0x12, 0x34, 0x56, 0x78]
+        );
+        // Short calldata signs as zero, not as a zero-padded prefix (`msg.sig`).
+        assert_eq!(selector(&[0xab]), [0; 4]);
+        assert_eq!(selector(&[0xab, 0xcd, 0xef]), [0; 4]);
+        assert_eq!(selector(&[]), [0; 4]);
+    }
 
     #[test]
     fn encoding_rejects_a_zero_inputs_hash() {

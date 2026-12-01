@@ -316,17 +316,7 @@ impl EvmSketchExecutorCache {
             }
         }
 
-        let url = Url::parse(rpc_url).map_err(|e| anyhow!("Invalid RPC URL: {}", e))?;
-        let chain_id = self.chain_id(rpc_url).await?;
-
-        let exec = Arc::new(
-            EvmSketchExecutorBuilder::new()
-                .rpc_url(url)
-                .with_chain_id(chain_id)
-                .at_block(BlockNumberOrTag::Number(block_number))
-                .build()
-                .await?,
-        );
+        let exec = self.build_executor(rpc_url, block_number).await?;
         {
             let mut cache = self.inner.lock().expect("executor cache mutex poisoned");
             cache.put(key, Arc::clone(&exec));
@@ -342,6 +332,24 @@ impl EvmSketchExecutorCache {
 }
 
 impl EvmSketchExecutorCache {
+    /// A new executor at `block_number`, bypassing the cache.
+    async fn build_executor(
+        &self,
+        rpc_url: &str,
+        block_number: u64,
+    ) -> Result<Arc<DefaultEvmSketchExecutor>> {
+        let url = Url::parse(rpc_url).map_err(|e| anyhow!("Invalid RPC URL: {}", e))?;
+        let chain_id = self.chain_id(rpc_url).await?;
+        Ok(Arc::new(
+            EvmSketchExecutorBuilder::new()
+                .rpc_url(url)
+                .with_chain_id(chain_id)
+                .at_block(BlockNumberOrTag::Number(block_number))
+                .build()
+                .await?,
+        ))
+    }
+
     /// The chain ID behind `rpc_url`. It is static per network, so it is fetched once per URL and
     /// reused across blocks.
     pub async fn chain_id(&self, rpc_url: &str) -> Result<u64> {
@@ -369,36 +377,50 @@ impl EvmSketchExecutorCache {
     /// As [`Self::get_or_build_timed`], but the executor must be anchored at `block_hash`.
     ///
     /// Executors are cached by block number, so after a reorg a cached one can hold the orphaned
-    /// block's state. One that does is dropped and rebuilt at the canonical block; if the rebuild
-    /// still lands elsewhere (the block reorged again mid-build), the lookup fails rather than
-    /// pricing a trace against state it didn't run on.
+    /// block's state. A cached executor at another hash is never served: a fresh one is built
+    /// outside the cache and replaces it only if it lands at `block_hash`. If it lands elsewhere
+    /// (`block_hash` was orphaned, or the block moved mid-build), the lookup fails and leaves the
+    /// cache as it was, so a stale lookup can't evict an executor a current one is using.
     pub async fn get_or_build_at_hash_timed(
         &self,
         rpc_url: &str,
         block_number: u64,
         block_hash: B256,
     ) -> Result<(Arc<DefaultEvmSketchExecutor>, ExecutorLookup)> {
-        let (executor, lookup) = self.get_or_build_timed(rpc_url, block_number).await?;
-        if executor.anchor_block_hash() == block_hash {
-            return Ok((executor, lookup));
+        let started = Instant::now();
+        let key = (rpc_url.to_string(), block_number);
+        {
+            let mut cache = self.inner.lock().expect("executor cache mutex poisoned");
+            if let Some(exec) = cache
+                .get(&key)
+                .filter(|e| e.anchor_block_hash() == block_hash)
+            {
+                return Ok((
+                    Arc::clone(exec),
+                    ExecutorLookup {
+                        cache_hit: true,
+                        build: started.elapsed(),
+                    },
+                ));
+            }
+        }
+        let exec = self.build_executor(rpc_url, block_number).await?;
+        let built_at = exec.anchor_block_hash();
+        if built_at != block_hash {
+            bail!(
+                "block {block_number} is not at {block_hash} (the node has it at {built_at}); \
+                 it was reorged out or moved while building its executor"
+            );
         }
         self.inner
             .lock()
             .expect("executor cache mutex poisoned")
-            .pop(&(rpc_url.to_string(), block_number));
-        let (executor, rebuilt) = self.get_or_build_timed(rpc_url, block_number).await?;
-        let built_at = executor.anchor_block_hash();
-        if built_at != block_hash {
-            bail!(
-                "block {block_number} moved while building its executor: expected {block_hash}, \
-                 built at {built_at}"
-            );
-        }
+            .put(key, Arc::clone(&exec));
         Ok((
-            executor,
+            exec,
             ExecutorLookup {
                 cache_hit: false,
-                build: lookup.build + rebuilt.build,
+                build: started.elapsed(),
             },
         ))
     }
@@ -2019,7 +2041,8 @@ pub struct EncodedFrameTree {
     pub root_calldata_hash: B256,
     pub anchor_block_number: u64,
     pub anchor_block_hash: B256,
-    /// `msg.sig` of the traced call: its calldata's first four bytes, zero-padded.
+    /// The traced call's `targetFunction`: its calldata's first four bytes, or zero for shorter
+    /// calldata ([`gas_analyzer_core::nested::root_selector`]).
     pub root_selector: FixedBytes<4>,
     /// The `msg.value` the call was traced with, which the root leaf binds.
     pub root_value: U256,
@@ -2076,7 +2099,12 @@ impl EncodedFrameTree {
 /// so a reorg can't leave the signed inputs commitment naming a block the trace never ran on.
 /// The request must name its sender (`from`): it is the caller the commitment binds. A request
 /// without `gas` is traced under the anchor block's gas limit, capped by EIP-7825 where active,
-/// and that limit is what the tree commits.
+/// and that limit is what the tree commits; one whose `gas` exceeds that cap is refused.
+///
+/// The trace node must not clamp the committed limit: its gas cap (`--rpc.gascap` on geth and
+/// reth) must be at least [`EncodedFrameTree::gas_limit`], or lifted (`--rpc.gascap=0`), as the
+/// Unbounded profile already requires. A node that clamps silently traces under less gas than
+/// the tree commits.
 ///
 /// Whether a callee can be nested is read at the anchor block, the state the call is traced
 /// against, so every operator answers the same way. A read that reverts means the callee is not
@@ -2122,9 +2150,7 @@ pub async fn call_to_frame_tree_with_evmsketch(
         .map(|b| b.as_ref())
         .unwrap_or_default();
     let root_calldata_hash = keccak256(calldata);
-    let mut root_selector = FixedBytes::<4>::ZERO;
-    let selector_len = calldata.len().min(4);
-    root_selector[..selector_len].copy_from_slice(&calldata[..selector_len]);
+    let root_selector = gas_analyzer_core::nested::root_selector(calldata);
     let sets_code = sets_code(&tx_request);
     let authorities = authorities(&tx_request);
     let block_gas_limit = profile.block_gas_limit_override().unwrap_or_default();
@@ -2151,7 +2177,8 @@ pub async fn call_to_frame_tree_with_evmsketch(
     let block = BlockId::from(anchor_block_hash);
     // Left unset, the node would pick the call's gas itself, and a replay under the chain's own
     // limits could run out where the trace didn't. Resolve it here and trace under what's signed.
-    let gas_limit = match profile.tx_gas_limit_override().or(tx_request.gas) {
+    let gas_limit = match profile.tx_gas_limit_override() {
+        // A pinned profile limit (Unbounded) deliberately lifts the chain's caps.
         Some(gas) => gas,
         None => {
             let chain_id = cache.chain_id(rpc_url).await?;
@@ -2164,7 +2191,21 @@ pub async fn call_to_frame_tree_with_evmsketch(
                     )
                 })
                 .unwrap_or_default();
-            gas_analyzer_estimator::effective_tx_gas_limit(anchor.gas_limit, spec)
+            match tx_request.gas {
+                // Over EIP-7825's cap the node would clamp or refuse it, and the chain could
+                // never run it: refuse it rather than commit a limit the trace didn't run under.
+                Some(gas) => {
+                    let cap = gas_analyzer_estimator::effective_tx_gas_limit(gas, spec);
+                    if gas > cap {
+                        bail!(
+                            "request gas {gas} exceeds the per-transaction cap {cap} at block \
+                             {block_number}; a frame tree commits the gas its trace ran under"
+                        );
+                    }
+                    gas
+                }
+                None => gas_analyzer_estimator::effective_tx_gas_limit(anchor.gas_limit, spec),
+            }
         }
     };
     tx_request.gas = Some(gas_limit);
@@ -3614,7 +3655,15 @@ mod tests {
             else {
                 panic!("the orphaned block can't be built anymore");
             };
-            assert!(err.to_string().contains("moved while building"), "{err}");
+            assert!(err.to_string().contains("is not at"), "{err}");
+
+            // The stale lookup left the canonical executor cached.
+            let (cached, again) = cache
+                .get_or_build_at_hash_timed(&anvil.url, number, canonical)
+                .await
+                .expect("still cached");
+            assert!(again.cache_hit, "a stale lookup doesn't evict");
+            assert!(Arc::ptr_eq(&cached, &executor));
         }
 
         /// The inputs hash commits to everything the trace ran under, not just caller, anchor
@@ -3697,6 +3746,29 @@ mod tests {
             assert_eq!(ungassed_tree.gas_limit, anchor_gas_limit.min(1 << 24));
             assert_ne!(ungassed_tree.gas_limit, 0);
             assert_ne!(ungassed_tree.inputs_hash(), chain_tree.inputs_hash());
+
+            // Chain refuses request gas over EIP-7825's cap (Sepolia is past Osaka): the node
+            // would clamp or refuse it, so the trace couldn't run under what's committed.
+            let mut overgassed = request.clone();
+            overgassed.gas = Some((1 << 24) + 1);
+            let refused = call_to_frame_tree_with_evmsketch(
+                &cache,
+                anvil.url.clone(),
+                overgassed.clone(),
+                block,
+                StateEncoding::Canonical,
+                SimProfile::Chain,
+                &FREE_NESTING,
+            )
+            .await;
+            let Err(err) = refused else {
+                panic!("over-cap request gas is refused under Chain");
+            };
+            assert!(err.to_string().contains("per-transaction cap"), "{err}");
+
+            // Unbounded pins its own limits, so the same request is fine there.
+            let lifted_tree = tree_under(overgassed, SimProfile::Unbounded).await;
+            assert_eq!(lifted_tree.gas_limit, UNBOUNDED_TX_GAS_LIMIT);
 
             // Unbounded: the pinned limits replace the request's gas.
             let unbounded_tree = tree_under(request.clone(), SimProfile::Unbounded).await;
