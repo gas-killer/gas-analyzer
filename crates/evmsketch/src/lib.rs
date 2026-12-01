@@ -7,7 +7,7 @@
 //! via `debug_traceTransaction`, and gas estimation is delegated to the
 //! `gas-analyzer-estimator` crate which uses revm directly.
 
-use alloy::primitives::{Address, B256, Bytes, TxKind, U256};
+use alloy::primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
 use alloy::rpc::types::eth::TransactionRequest;
 use alloy::rpc::types::trace::geth::{CallFrame, DiffMode};
 use alloy_eips::BlockId;
@@ -1947,8 +1947,10 @@ async fn prestate_diff_and_call_frame<P: Provider + DebugApi>(
 // Nested settlement
 // ============================================================================
 
-/// `type(IGasKillerNested).interfaceId` in solidity-sdk.
-pub const GAS_KILLER_NESTED_INTERFACE_ID: [u8; 4] = [0x78, 0x48, 0x18, 0x74];
+/// `type(IGasKillerNested).interfaceId` in solidity-sdk v0.3.0. `TreeSubmission.inputsHash` moved
+/// it from v0.2.0's `0x78481874`, so a v0.2.0 consumer, whose `rootLeaf` this crate no longer
+/// produces, is never nested.
+pub const GAS_KILLER_NESTED_INTERFACE_ID: [u8; 4] = [0xcc, 0xa9, 0xd5, 0x00];
 /// `supportsInterface(bytes4)`
 const SUPPORTS_INTERFACE_SELECTOR: [u8; 4] = [0x01, 0xff, 0xc9, 0xa7];
 /// `schnorrRegistry()`
@@ -1970,6 +1972,26 @@ pub struct EncodedFrameTree {
     pub extraction: Extraction,
     pub executor_cache_hit: bool,
     pub timings: EncodePhaseTimings,
+    /// The traced request's sender, `keccak256` of its calldata, and the block whose state it
+    /// was traced against: everything [`Self::inputs_hash`] commits to but the block's hash.
+    pub root_caller: Address,
+    pub root_calldata_hash: B256,
+    pub anchor_block_number: u64,
+}
+
+impl EncodedFrameTree {
+    /// The `root_inputs_hash` to pass to [`encode_frame_tree`](gas_analyzer_core::nested::encode_frame_tree):
+    /// the commitment to exactly the inputs this tree was traced from, given the hash of
+    /// [`Self::anchor_block_number`]. Any other value has the quorum sign inputs no honest trace
+    /// opens to.
+    pub fn inputs_hash(&self, anchor_block_hash: B256) -> B256 {
+        gas_analyzer_core::nested::inputs_hash(
+            self.root_caller,
+            self.anchor_block_number,
+            anchor_block_hash,
+            self.root_calldata_hash,
+        )
+    }
 }
 
 /// Like [`call_to_encoded_state_updates_with_evmsketch_profiled`], but a `CALL` into another
@@ -2010,6 +2032,13 @@ pub async fn call_to_frame_tree_with_evmsketch(
         .ok_or_else(|| anyhow!("Transaction must have a 'to' address"))?;
     let caller_address = tx_request.from.unwrap_or_default();
     let tx_value = tx_request.value.unwrap_or_default();
+    let root_calldata_hash = keccak256(
+        tx_request
+            .input
+            .input()
+            .map(|b| b.as_ref())
+            .unwrap_or_default(),
+    );
     let sets_code = sets_code(&tx_request);
     let authorities = authorities(&tx_request);
     let block = BlockId::Number(BlockNumberOrTag::Number(block_number));
@@ -2057,6 +2086,9 @@ pub async fn call_to_frame_tree_with_evmsketch(
                     prefetch: estimate.prefetch,
                     revm_estimate: estimate.execute,
                 },
+                root_caller: caller_address,
+                root_calldata_hash,
+                anchor_block_number: block_number,
             });
         }
     }
@@ -2141,6 +2173,9 @@ pub async fn call_to_frame_tree_with_evmsketch(
             prefetch,
             revm_estimate,
         },
+        root_caller: caller_address,
+        root_calldata_hash,
+        anchor_block_number: block_number,
     })
 }
 
@@ -3344,10 +3379,18 @@ mod tests {
                     .any(|u| matches!(u, StateUpdate::Nested(n) if n.target == chain.vault))
             );
 
+            let anchor_hash = anvil
+                .provider()
+                .get_block_by_number(tree.anchor_block_number.into())
+                .await
+                .expect("anchor block")
+                .expect("anchor block exists")
+                .header
+                .hash;
             let encoded = gas_analyzer_core::nested::encode_frame_tree(
                 &tree.frames,
                 [0x9c, 0x6e, 0xfc, 0x5a].into(),
-                B256::ZERO,
+                tree.inputs_hash(anchor_hash),
                 U256::ZERO,
                 SEPOLIA_CHAIN_ID,
                 1_000,

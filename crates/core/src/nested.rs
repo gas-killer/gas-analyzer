@@ -1564,7 +1564,10 @@ pub struct EncodedTree {
 ///
 /// `root_value` is the `msg.value` the tree settles with. The trace can't supply it, which is why
 /// the root frame's own `value` is always zero. `root_inputs_hash` is the root call's
-/// [`inputs_hash`], which needs the anchor block's hash the trace doesn't carry either.
+/// [`inputs_hash`], which needs the anchor block's hash the trace doesn't carry either. It must
+/// commit to the caller, anchor block and calldata the frames were traced from (evmsketch's
+/// `EncodedFrameTree::inputs_hash` builds it from the trace): signers are slashable for a tree
+/// whose committed inputs don't reproduce it. Zero is rejected, as v0.3.0 settlement rejects it.
 pub fn encode_frame_tree(
     frames: &[FrameProgram],
     root_selector: FixedBytes<4>,
@@ -1576,6 +1579,9 @@ pub fn encode_frame_tree(
     let n = frames.len();
     if n == 0 {
         bail!("a frame tree needs a root frame");
+    }
+    if root_inputs_hash.is_zero() {
+        bail!("a frame tree needs the root call's inputs hash; settlement rejects a zero one");
     }
     let mut frame_leaves = vec![B256::ZERO; n];
     let mut programs = vec![Bytes::new(); n];
@@ -3083,7 +3089,7 @@ mod tests {
         );
         let selector = FixedBytes::from([0xde, 0xad, 0xbe, 0xef]);
         let encoded =
-            encode_frame_tree(&tree.frames, selector, B256::ZERO, U256::ZERO, 1, 1060).unwrap();
+            encode_frame_tree(&tree.frames, selector, INPUTS, U256::ZERO, 1, 1060).unwrap();
 
         assert_eq!(encoded.leaves.len(), 4);
         assert_eq!(encoded.leaves[0], expiry_leaf(1, ROOT, 1060));
@@ -3104,7 +3110,7 @@ mod tests {
                 1,
                 ROOT,
                 selector,
-                B256::ZERO,
+                INPUTS,
                 &encoded.programs[0],
                 U256::ZERO
             )
@@ -3147,8 +3153,8 @@ mod tests {
         let selector = FixedBytes::from([0xde, 0xad, 0xbe, 0xef]);
         let value = U256::from(10).pow(U256::from(18));
         let unvalued =
-            encode_frame_tree(&tree.frames, selector, B256::ZERO, U256::ZERO, 1, 1060).unwrap();
-        let valued = encode_frame_tree(&tree.frames, selector, B256::ZERO, value, 1, 1060).unwrap();
+            encode_frame_tree(&tree.frames, selector, INPUTS, U256::ZERO, 1, 1060).unwrap();
+        let valued = encode_frame_tree(&tree.frames, selector, INPUTS, value, 1, 1060).unwrap();
 
         assert_eq!(
             valued.frame_leaves[0],
@@ -3157,7 +3163,7 @@ mod tests {
                 1,
                 ROOT,
                 selector,
-                B256::ZERO,
+                INPUTS,
                 &valued.programs[0],
                 value
             )
@@ -3173,15 +3179,7 @@ mod tests {
         let tree = split(root_calls(B, 0, 1_000_000, 100_000), &[B]);
         let selector = FixedBytes::from([0xde, 0xad, 0xbe, 0xef]);
         let encode = |chain_id| {
-            encode_frame_tree(
-                &tree.frames,
-                selector,
-                B256::ZERO,
-                U256::ZERO,
-                chain_id,
-                1060,
-            )
-            .unwrap()
+            encode_frame_tree(&tree.frames, selector, INPUTS, U256::ZERO, chain_id, 1060).unwrap()
         };
         let one = encode(1);
         assert_eq!(
@@ -3191,7 +3189,7 @@ mod tests {
                 1,
                 ROOT,
                 selector,
-                B256::ZERO,
+                INPUTS,
                 &one.programs[0],
                 U256::ZERO
             )
@@ -3200,10 +3198,12 @@ mod tests {
         assert_ne!(encode(2).frame_leaves[0], one.frame_leaves[0]);
     }
 
+    /// A non-zero root inputs hash; settlement rejects a zero one.
+    const INPUTS: B256 = B256::repeat_byte(0x11);
+
     #[test]
-    fn encoding_rejects_a_frame_without_an_index() {
-        let mut tree = split(root_calls(B, 0, 1_000_000, 100_000), &[B]);
-        tree.frames[1].transition_index = None;
+    fn encoding_rejects_a_zero_inputs_hash() {
+        let tree = split(root_calls(B, 0, 1_000_000, 100_000), &[B]);
         assert!(
             encode_frame_tree(
                 &tree.frames,
@@ -3214,6 +3214,16 @@ mod tests {
                 1060,
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn encoding_rejects_a_frame_without_an_index() {
+        let mut tree = split(root_calls(B, 0, 1_000_000, 100_000), &[B]);
+        tree.frames[1].transition_index = None;
+        assert!(
+            encode_frame_tree(&tree.frames, FixedBytes::ZERO, INPUTS, U256::ZERO, 1, 1060,)
+                .is_err()
         );
     }
 }

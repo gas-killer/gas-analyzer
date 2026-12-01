@@ -203,10 +203,11 @@ sol! {
     error RevertingContext(uint256 index, address target, bytes revertData, bytes callargs);
 }
 
-/// The `IGasKillerSDK` interface ID a solidity-sdk v0.2.0 consumer reports through ERC-165: the
-/// release whose programs and digests this crate produces.
+/// The `IGasKillerSDK` interface ID a solidity-sdk v0.3.0 consumer reports through ERC-165: the
+/// release whose digests this crate produces. v0.3.0's `inputsHash` parameter moved it from
+/// v0.2.0's `0x57a9b002`, so a v0.2.0 consumer, which can't verify a v0.3.0 digest, fails the probe.
 pub const GAS_KILLER_SDK_INTERFACE_ID: alloy_primitives::FixedBytes<4> =
-    alloy_primitives::FixedBytes([0x57, 0xa9, 0xb0, 0x02]);
+    alloy_primitives::FixedBytes([0xe7, 0xde, 0x25, 0x54]);
 
 /// Opcode type alias
 pub type Opcode = String;
