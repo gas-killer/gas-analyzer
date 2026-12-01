@@ -41,6 +41,17 @@ pub const EXPIRY_LEAF_TAG: B256 =
 pub const FRAME_MODE: u8 = 0;
 
 sol! {
+    /// solidity-sdk's `Authorization`: an EIP-7702 authorization tuple, as signed.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Authorization {
+        uint256 chainId;
+        address delegate;
+        uint64 nonce;
+        uint8 yParity;
+        uint256 r;
+        uint256 s;
+    }
+
     /// `NestedFrames.nestedLeaf`'s preimage, field for field.
     struct NestedLeafPreimage {
         bytes32 tag;
@@ -79,16 +90,43 @@ pub const TRANSITION_DIGEST_VERSION: B256 =
     b256!("0x759240d1f4b5ca8d389d48ae09f09f59bf07e4fe7c14e2e8b5b74d5e5796d7d4");
 
 /// The commitment to a transition's traced inputs that the quorum signs inside the digest:
-/// `keccak256(abi.encode(caller, anchorBlockNumber, anchorBlockHash, keccak256(calldata)))`, as
-/// solidity-sdk v0.3.0's `TransitionDigest.inputsHash`. It lets a wrong transition be re-executed
-/// from its signed inputs and attributed to its signers.
+/// `keccak256(abi.encode(caller, anchorBlockNumber, anchorBlockHash, keccak256(calldata),
+/// gasLimit, blockGasLimit, authorizationsHash))`, as solidity-sdk v0.3.0's
+/// `TransitionDigest.inputsHash`. It lets a wrong transition be re-executed from its signed
+/// inputs and attributed to its signers, so it covers everything the trace depends on: the gas
+/// limits it ran under (zero for the chain's own) and its EIP-7702 authorizations
+/// ([`authorizations_hash`]).
+#[allow(clippy::too_many_arguments)]
 pub fn inputs_hash(
     caller: Address,
     block_number: u64,
     block_hash: B256,
     calldata_hash: B256,
+    gas_limit: u64,
+    block_gas_limit: u64,
+    authorizations_hash: B256,
 ) -> B256 {
-    keccak256((caller, U256::from(block_number), block_hash, calldata_hash).abi_encode_params())
+    keccak256(
+        (
+            caller,
+            U256::from(block_number),
+            block_hash,
+            calldata_hash,
+            U256::from(gas_limit),
+            U256::from(block_gas_limit),
+            authorizations_hash,
+        )
+            .abi_encode_params(),
+    )
+}
+
+/// `TransitionDigest.authorizationsHash`: `keccak256(abi.encode(authorizations))` in signed
+/// order, or zero for none.
+pub fn authorizations_hash(authorizations: &[Authorization]) -> B256 {
+    if authorizations.is_empty() {
+        return B256::ZERO;
+    }
+    keccak256((authorizations.to_vec(),).abi_encode_params())
 }
 
 /// The root frame's leaf: the single-transition digest for the `msg.value` the tree settles
@@ -1557,6 +1595,8 @@ pub struct EncodedTree {
     pub root_children: Vec<Bytes>,
     pub root_proof: Vec<B256>,
     pub expiry_proof: Vec<B256>,
+    /// The `root_inputs_hash` bound into the root leaf: `TreeSubmission.inputsHash` must equal it.
+    pub inputs_hash: B256,
 }
 
 /// Hash every frame bottom-up (a `NESTED` op names its child's leaf, and a leaf hashes its
@@ -1565,9 +1605,10 @@ pub struct EncodedTree {
 /// `root_value` is the `msg.value` the tree settles with. The trace can't supply it, which is why
 /// the root frame's own `value` is always zero. `root_inputs_hash` is the root call's
 /// [`inputs_hash`], which needs the anchor block's hash the trace doesn't carry either. It must
-/// commit to the caller, anchor block and calldata the frames were traced from (evmsketch's
-/// `EncodedFrameTree::inputs_hash` builds it from the trace): signers are slashable for a tree
-/// whose committed inputs don't reproduce it. Zero is rejected, as v0.3.0 settlement rejects it.
+/// commit to the caller, anchor block and calldata the frames were traced from, and
+/// `root_selector` must be that calldata's `msg.sig`: signers are slashable for a tree whose
+/// committed inputs don't reproduce it. evmsketch's `EncodedFrameTree::encode` passes both from
+/// the trace. Zero inputs are rejected, as v0.3.0 settlement rejects them.
 pub fn encode_frame_tree(
     frames: &[FrameProgram],
     root_selector: FixedBytes<4>,
@@ -1665,6 +1706,7 @@ pub fn encode_frame_tree(
         programs,
         witnesses,
         root_children,
+        inputs_hash: root_inputs_hash,
     })
 }
 
@@ -1716,9 +1758,30 @@ mod tests {
                 B0B,
                 1060,
                 keccak256("block"),
-                keccak256(bytes!("12345678c0ffee"))
+                keccak256(bytes!("12345678c0ffee")),
+                1 << 40,
+                1 << 40,
+                keccak256("auths"),
             ),
-            b256!("0x1e10d994d594b7b5587b81df264c7ba16bce037b679ea0804b33678fec4b3bd1")
+            b256!("0x5378a5944afef57917c4fe87b5a616fd97dd2c7c98fab9c6d3c297019765d4b5")
+        );
+    }
+
+    /// Against `keccak256(abi.encode(authorizations))` as `cast` computes it.
+    #[test]
+    fn authorizations_hash_matches_solidity() {
+        assert_eq!(authorizations_hash(&[]), B256::ZERO);
+        let auth = Authorization {
+            chainId: U256::from(1),
+            delegate: address!("0x000000000000000000000000000000000000de1e"),
+            nonce: 7,
+            yParity: 1,
+            r: U256::from(2),
+            s: U256::from(3),
+        };
+        assert_eq!(
+            authorizations_hash(&[auth]),
+            b256!("0xfa775a0a1387e0312f12f87fab7774d9206856b4f546ce11ead1c99ea4549924")
         );
     }
 

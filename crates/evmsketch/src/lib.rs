@@ -7,7 +7,7 @@
 //! via `debug_traceTransaction`, and gas estimation is delegated to the
 //! `gas-analyzer-estimator` crate which uses revm directly.
 
-use alloy::primitives::{Address, B256, Bytes, TxKind, U256, keccak256};
+use alloy::primitives::{Address, B256, Bytes, FixedBytes, TxKind, U256, keccak256};
 use alloy::rpc::types::eth::TransactionRequest;
 use alloy::rpc::types::trace::geth::{CallFrame, DiffMode};
 use alloy_eips::BlockId;
@@ -1973,23 +1973,51 @@ pub struct EncodedFrameTree {
     pub executor_cache_hit: bool,
     pub timings: EncodePhaseTimings,
     /// The traced request's sender, `keccak256` of its calldata, and the block whose state it
-    /// was traced against: everything [`Self::inputs_hash`] commits to but the block's hash.
+    /// was traced against, by number and by the hash it was traced at: with the gas limits and
+    /// authorizations below, what [`Self::inputs_hash`] commits to.
     pub root_caller: Address,
     pub root_calldata_hash: B256,
     pub anchor_block_number: u64,
+    pub anchor_block_hash: B256,
+    /// `msg.sig` of the traced call: its calldata's first four bytes, zero-padded.
+    pub root_selector: FixedBytes<4>,
+    /// The transaction and block gas limits the call was traced under: the profile's pinned
+    /// overrides, else the request's own `gas`; zero for the chain's own.
+    pub gas_limit: u64,
+    pub block_gas_limit: u64,
+    /// The request's EIP-7702 authorization list, in signed order.
+    pub authorizations: Vec<gas_analyzer_core::nested::Authorization>,
 }
 
 impl EncodedFrameTree {
-    /// The `root_inputs_hash` to pass to [`encode_frame_tree`](gas_analyzer_core::nested::encode_frame_tree):
-    /// the commitment to exactly the inputs this tree was traced from, given the hash of
-    /// [`Self::anchor_block_number`]. Any other value has the quorum sign inputs no honest trace
-    /// opens to.
-    pub fn inputs_hash(&self, anchor_block_hash: B256) -> B256 {
+    /// The commitment to exactly the inputs this tree was traced from, as the quorum signs it.
+    pub fn inputs_hash(&self) -> B256 {
         gas_analyzer_core::nested::inputs_hash(
             self.root_caller,
             self.anchor_block_number,
-            anchor_block_hash,
+            self.anchor_block_hash,
             self.root_calldata_hash,
+            self.gas_limit,
+            self.block_gas_limit,
+            gas_analyzer_core::nested::authorizations_hash(&self.authorizations),
+        )
+    }
+
+    /// Hash and package the tree for `verifyAndUpdateTree`, binding the traced call's selector
+    /// and [`Self::inputs_hash`] into the root leaf, so neither can disagree with the trace.
+    pub fn encode(
+        &self,
+        root_value: U256,
+        chain_id: u64,
+        expiry_block: u64,
+    ) -> Result<gas_analyzer_core::nested::EncodedTree> {
+        gas_analyzer_core::nested::encode_frame_tree(
+            &self.frames,
+            self.root_selector,
+            self.inputs_hash(),
+            root_value,
+            chain_id,
+            expiry_block,
         )
     }
 }
@@ -1997,7 +2025,11 @@ impl EncodedFrameTree {
 /// Like [`call_to_encoded_state_updates_with_evmsketch_profiled`], but a `CALL` into another
 /// SDK consumer that shares the root's registry becomes its own frame.
 ///
-/// Whether a callee can be nested is read at `block_number`, the state the call is traced
+/// `block_number` is resolved to its hash once, and everything is traced and read at that hash,
+/// so a reorg can't leave the signed inputs commitment naming a block the trace never ran on.
+/// The request must name its sender (`from`): it is the caller the commitment binds.
+///
+/// Whether a callee can be nested is read at the anchor block, the state the call is traced
 /// against, so every operator answers the same way. A read that reverts means the callee is not
 /// a nestable consumer; any other RPC failure fails the run rather than guessing, since a guess
 /// could split operators across two different trees.
@@ -2030,18 +2062,47 @@ pub async fn call_to_frame_tree_with_evmsketch(
             TxKind::Create => None,
         })
         .ok_or_else(|| anyhow!("Transaction must have a 'to' address"))?;
-    let caller_address = tx_request.from.unwrap_or_default();
+    let caller_address = tx_request.from.ok_or_else(|| {
+        anyhow!("a frame tree commits to its caller; the request must set 'from'")
+    })?;
     let tx_value = tx_request.value.unwrap_or_default();
-    let root_calldata_hash = keccak256(
-        tx_request
-            .input
-            .input()
-            .map(|b| b.as_ref())
-            .unwrap_or_default(),
-    );
+    let calldata: &[u8] = tx_request
+        .input
+        .input()
+        .map(|b| b.as_ref())
+        .unwrap_or_default();
+    let root_calldata_hash = keccak256(calldata);
+    let mut root_selector = FixedBytes::<4>::ZERO;
+    let selector_len = calldata.len().min(4);
+    root_selector[..selector_len].copy_from_slice(&calldata[..selector_len]);
     let sets_code = sets_code(&tx_request);
     let authorities = authorities(&tx_request);
-    let block = BlockId::Number(BlockNumberOrTag::Number(block_number));
+    let gas_limit = profile
+        .tx_gas_limit_override()
+        .or(tx_request.gas)
+        .unwrap_or_default();
+    let block_gas_limit = profile.block_gas_limit_override().unwrap_or_default();
+    let authorizations: Vec<gas_analyzer_core::nested::Authorization> = tx_request
+        .authorization_list
+        .iter()
+        .flatten()
+        .map(|auth| gas_analyzer_core::nested::Authorization {
+            chainId: auth.chain_id,
+            delegate: auth.address,
+            nonce: auth.nonce,
+            yParity: auth.y_parity(),
+            r: auth.r(),
+            s: auth.s(),
+        })
+        .collect();
+    let anchor_block_hash = provider
+        .get_block_by_number(BlockNumberOrTag::Number(block_number))
+        .await
+        .with_context(|| format!("fetching anchor block {block_number}"))?
+        .ok_or_else(|| anyhow!("anchor block {block_number} not found"))?
+        .header
+        .hash;
+    let block = BlockId::from(anchor_block_hash);
 
     let mut trace_fetch = Duration::ZERO;
     let mut extraction = Extraction::StructLog;
@@ -2089,6 +2150,11 @@ pub async fn call_to_frame_tree_with_evmsketch(
                 root_caller: caller_address,
                 root_calldata_hash,
                 anchor_block_number: block_number,
+                anchor_block_hash,
+                root_selector,
+                gas_limit,
+                block_gas_limit,
+                authorizations,
             });
         }
     }
@@ -2176,6 +2242,11 @@ pub async fn call_to_frame_tree_with_evmsketch(
         root_caller: caller_address,
         root_calldata_hash,
         anchor_block_number: block_number,
+        anchor_block_hash,
+        root_selector,
+        gas_limit,
+        block_gas_limit,
+        authorizations,
     })
 }
 
@@ -3379,23 +3450,21 @@ mod tests {
                     .any(|u| matches!(u, StateUpdate::Nested(n) if n.target == chain.vault))
             );
 
-            let anchor_hash = anvil
+            assert_eq!(
+                tree.root_selector,
+                FixedBytes::from([0x9c, 0x6e, 0xfc, 0x5a])
+            );
+            let anchor = anvil
                 .provider()
                 .get_block_by_number(tree.anchor_block_number.into())
                 .await
                 .expect("anchor block")
-                .expect("anchor block exists")
-                .header
-                .hash;
-            let encoded = gas_analyzer_core::nested::encode_frame_tree(
-                &tree.frames,
-                [0x9c, 0x6e, 0xfc, 0x5a].into(),
-                tree.inputs_hash(anchor_hash),
-                U256::ZERO,
-                SEPOLIA_CHAIN_ID,
-                1_000,
-            )
-            .expect("encodable tree");
+                .expect("anchor block exists");
+            assert_eq!(tree.anchor_block_hash, anchor.header.hash);
+            let encoded = tree
+                .encode(U256::ZERO, SEPOLIA_CHAIN_ID, 1_000)
+                .expect("encodable tree");
+            assert_eq!(encoded.inputs_hash, tree.inputs_hash());
             assert_eq!(encoded.leaves.len(), 4);
             assert_eq!(encoded.root_children.len(), 1);
             let _ = chain.registry;
