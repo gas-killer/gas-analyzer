@@ -93,9 +93,15 @@ pub const TRANSITION_DIGEST_VERSION: B256 =
 /// `keccak256(abi.encode(caller, anchorBlockNumber, anchorBlockHash, keccak256(calldata),
 /// gasLimit, blockGasLimit, authorizationsHash))`, as solidity-sdk v0.3.0's
 /// `TransitionDigest.inputsHash`. It lets a wrong transition be re-executed from its signed
-/// inputs and attributed to its signers, so it covers everything the trace depends on: the gas
-/// limits it ran under (zero for the chain's own) and its EIP-7702 authorizations
-/// ([`authorizations_hash`]).
+/// inputs and attributed to its signers. Besides the caller, anchor block and calldata, it covers
+/// the gas limits the call ran under (zero for the chain's own) and its EIP-7702 authorizations
+/// ([`authorizations_hash`]). `msg.value` and the selector are bound by the root leaf instead.
+///
+/// It does **not** yet cover every request field the trace can depend on: the gas price
+/// (`GASPRICE`, solidity-sdk#131), the access list (warm/cold costs, solidity-sdk#132), blob
+/// versioned hashes (`BLOBHASH`, solidity-sdk#133) and the nonce (self-sponsored 7702 validity,
+/// solidity-sdk#134). A request that sets them is traced with them, but a replay from this
+/// preimage won't see them.
 #[allow(clippy::too_many_arguments)]
 pub fn inputs_hash(
     caller: Address,
