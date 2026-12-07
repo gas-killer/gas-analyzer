@@ -478,7 +478,7 @@ impl EvmSketchExecutorBuilder {
             .map_err(|e| anyhow!("Failed to build EvmSketch: {}", e))?;
 
         let header = sketch.anchor.header();
-        let spec = alloy_evm::spec(&hardforks, header);
+        let spec = spec_override().unwrap_or_else(|| alloy_evm::spec(&hardforks, header));
 
         Ok(EvmSketchExecutor {
             sketch,
@@ -1656,10 +1656,55 @@ async fn local_observation<P: Provider + DebugApi>(
     }
 }
 
+/// Names the fork every call is priced under, in place of the chain's own schedule: a revm fork
+/// name such as `Osaka` or `Amsterdam`.
+///
+/// For test networks only. A node that runs a chain under some other fork than the chain's own
+/// schedule, such as an anvil fork of Sepolia pinned with `--hardfork osaka`, otherwise diverges
+/// from every local replay. Set against a real chain, it misprices every call.
+pub const SPEC_OVERRIDE_ENV: &str = "GAS_ANALYZER_SPEC";
+
+/// The fork [`SPEC_OVERRIDE_ENV`] names, read once.
+fn spec_override() -> Option<SpecId> {
+    static OVERRIDE: std::sync::OnceLock<Option<SpecId>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let name = std::env::var(SPEC_OVERRIDE_ENV).ok()?;
+        parse_spec_override(&name)
+    })
+}
+
+/// Parses a [`SPEC_OVERRIDE_ENV`] value; empty means unset. An unknown name is logged and ignored, so the analyzer
+/// falls back to the chain's schedule rather than failing every call.
+fn parse_spec_override(name: &str) -> Option<SpecId> {
+    if name.is_empty() {
+        return None;
+    }
+    match name.parse::<SpecId>() {
+        Ok(spec) => {
+            tracing::warn!(
+                ?spec,
+                "{SPEC_OVERRIDE_ENV} is set: pricing every call under this fork instead of the \
+                 chain's schedule (test networks only)"
+            );
+            Some(spec)
+        }
+        Err(_) => {
+            tracing::error!(
+                value = name,
+                "{SPEC_OVERRIDE_ENV} names no fork revm knows; using the chain's schedule"
+            );
+            None
+        }
+    }
+}
+
 /// The fork the node ran a call under, from the block it ran it in. A chain the analyzer has no
 /// fork schedule for runs under revm's default; a fork that changed what the call did would show
 /// up as a divergence, and one that changed its intrinsic cost as a failed probe.
 fn node_spec(node_env: &gas_analyzer_rpc::SimulatedEnv) -> SpecId {
+    if let Some(spec) = spec_override() {
+        return spec;
+    }
     chain_id_to_genesis_and_spec(node_env.chain_id)
         .map(|(_, hardforks)| {
             alloy_evm::spec_by_timestamp_and_block_number(
@@ -2633,6 +2678,14 @@ mod tests {
              would defeat N-1 anchoring in the gas estimators",
             reqs[0].1
         );
+    }
+
+    #[test]
+    fn test_parse_spec_override() {
+        assert_eq!(parse_spec_override("Osaka"), Some(SpecId::OSAKA));
+        assert_eq!(parse_spec_override("Amsterdam"), Some(SpecId::AMSTERDAM));
+        assert_eq!(parse_spec_override("NotAFork"), None);
+        assert_eq!(parse_spec_override(""), None);
     }
 
     /// `chain_id_to_genesis_and_spec` must accept mainnet (1), Sepolia
