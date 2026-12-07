@@ -3498,8 +3498,10 @@ mod tests {
         /// replay must start from the real pre-block state rather than an empty one.
         ///
         /// The probe writes a slot seeded non-zero, then records `gasleft()`. On chain that
-        /// write modifies an existing value; from empty state it would create one and cost
-        /// 17,100 gas more, shifting the recorded `gasleft()`.
+        /// write modifies an existing value; from empty state it would create one. Under
+        /// Amsterdam the regular cost of the two is the same, but a created slot also pays
+        /// EIP-8037 state gas (64 bytes at 1,530 gas each), and with no reservoir that comes out
+        /// of the gas `gasleft()` reads.
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "spawns a local anvil; run with --ignored"]
         async fn test_preceding_replay_reproduces_gasleft() {
@@ -3543,7 +3545,9 @@ mod tests {
                     hash
                 }
             };
-            let probe_hash = send(probe, 100_000).await;
+            // Room for two EIP-8037 slot creations (97,920 state gas each): slot 1 is new on
+            // chain, and the control below replays slot 0 as new too.
+            let probe_hash = send(probe, 300_000).await;
             let filler_hash = send(Address::repeat_byte(0xf1), 21_000).await;
             let _: serde_json::Value = provider
                 .raw_request("evm_mine".into(), ())
@@ -3618,10 +3622,12 @@ mod tests {
             let from_empty = empty_db
                 .storage_ref(probe, U256::from(1))
                 .expect("storage read");
+            let sstore_set_state_gas = revm::primitives::eip8037::SSTORE_SET_BYTES
+                * revm::primitives::eip8037::CPSB_GLAMSTERDAM;
             assert_eq!(
                 on_chain - from_empty,
-                U256::from(17_100),
-                "from empty state the 5 -> 1 write is priced as 0 -> 1 (22,100 vs 5,000 gas)"
+                U256::from(sstore_set_state_gas),
+                "from empty state the 5 -> 1 write is priced as 0 -> 1, which pays state gas"
             );
         }
 
@@ -4369,8 +4375,19 @@ mod tests {
             let provider = anvil.provider();
             let consumer = address!("0x0000000000000000000000000000000000001001");
             // A hundred-slot writer, so the parse cost is decisively non-zero rather than
-            // riding on clock granularity, while the call still fits the request's gas.
+            // riding on clock granularity. Seeding the slots makes each write a modification:
+            // under Amsterdam a hundred slot creations would cost about 10M of state gas, far
+            // past the request's 3M.
             set_code(&provider, consumer, hundred_slot_writer_code()).await;
+            for slot in 1..=100u8 {
+                set_storage(
+                    &provider,
+                    consumer,
+                    B256::with_last_byte(slot),
+                    B256::with_last_byte(0xff),
+                )
+                .await;
+            }
             let block = provider.get_block_number().await.expect("block number");
             let cache = EvmSketchExecutorCache::new(4);
 
@@ -4970,6 +4987,18 @@ mod tests {
         // must still fit in one on-chain transaction.
         // ========================================================================
 
+        /// Anvil for the unbounded profile: `--disable-block-gas-limit` lifts the block's gas
+        /// limit, and the fork is pinned to Osaka.
+        ///
+        /// Under Amsterdam (EIP-8037), anvil keeps EIP-7825's 16,777,216 cap on a call's
+        /// regular gas even with the block limit lifted, so the 40M-gas loops below run out of
+        /// gas whatever the request's limit. reth v2.7.0, which the sim nodes run, lifts that cap
+        /// for `eth_call` and `debug_traceCall` under every fork, so Osaka is the anvil fork that
+        /// behaves like the production node here.
+        async fn spawn_unbounded() -> LocalAnvil {
+            LocalAnvil::spawn_with(&["--disable-block-gas-limit", "--hardfork", "osaka"]).await
+        }
+
         /// ~40M-gas busy loop (1,000,000 iterations × ~40 gas), then exactly one
         /// SSTORE(1, 0x42) and one LOG1(topic 0xee) — a minimal payload with
         /// compute far beyond a 30M block.
@@ -4998,7 +5027,8 @@ mod tests {
             hex_code("6103e8 5b 80 15 6015 57 80 6001 90 55 6001 90 03 6003 56 5b 00")
         }
 
-        /// The same loop over slots 100 down to 1, about 2.2M gas.
+        /// The same loop over slots 100 down to 1, writing each slot its own index. About 2.2M
+        /// gas under Osaka; under Amsterdam each slot it creates also costs 97,920 state gas.
         fn hundred_slot_writer_code() -> Bytes {
             hex_code("6064 5b 80 15 6014 57 80 6001 90 55 6001 90 03 6002 56 5b 00")
         }
@@ -5019,7 +5049,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "spawns a local anvil; requires foundry on PATH"]
         async fn chain_profile_oog_after_a_write_is_an_evm_failure() {
-            let anvil = LocalAnvil::spawn_with(&["--disable-block-gas-limit"]).await;
+            let anvil = spawn_unbounded().await;
             let provider = anvil.provider();
             let consumer = address!("0x0000000000000000000000000000000000002003");
             set_code(&provider, consumer, write_then_gigagas_code()).await;
@@ -5046,7 +5076,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "spawns a local anvil; requires foundry on PATH"]
         async fn test_unbounded_profile_extracts_beyond_block_gas_limit() {
-            let anvil = LocalAnvil::spawn_with(&["--disable-block-gas-limit"]).await;
+            let anvil = spawn_unbounded().await;
             let provider = anvil.provider();
             let consumer = address!("0x0000000000000000000000000000000000002001");
             set_code(&provider, consumer, gigagas_burner_code()).await;
@@ -5107,7 +5137,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "spawns a local anvil; requires foundry on PATH"]
         async fn unbounded_profile_accepts_a_multi_slot_payload_that_fits() {
-            let anvil = LocalAnvil::spawn_with(&["--disable-block-gas-limit"]).await;
+            let anvil = spawn_unbounded().await;
             let provider = anvil.provider();
             let consumer = address!("0x0000000000000000000000000000000000002002");
             set_code(&provider, consumer, gigagas_two_slot_code()).await;
@@ -5146,7 +5176,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "spawns a local anvil; requires foundry on PATH"]
         async fn unbounded_profile_rejects_a_payload_over_the_transaction_budget() {
-            let anvil = LocalAnvil::spawn_with(&["--disable-block-gas-limit"]).await;
+            let anvil = spawn_unbounded().await;
             let provider = anvil.provider();
             let consumer = address!("0x0000000000000000000000000000000000002004");
             set_code(&provider, consumer, thousand_slot_writer_code()).await;

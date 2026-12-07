@@ -23,8 +23,8 @@ gas-analyzer-rpc = { path = "../rpc" }
 reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.7.0" }
 revm = { version = "43.0.3" }
 revm-inspectors = "0.44"
-sp1-cc-client-executor = { git = "https://github.com/gas-killer/sp1-contract-call", rev = "35c76b32ea933d8b9d65a158b3b75e0485f6d857", package = "sp1-cc-client-executor" }
-sp1-cc-host-executor = { git = "https://github.com/gas-killer/sp1-contract-call", rev = "35c76b32ea933d8b9d65a158b3b75e0485f6d857", package = "sp1-cc-host-executor" }
+sp1-cc-client-executor = { git = "https://github.com/gas-killer/sp1-contract-call", rev = "3b1a219914b4905ac6c65d969faaef73c479c0c3", package = "sp1-cc-client-executor" }
+sp1-cc-host-executor = { git = "https://github.com/gas-killer/sp1-contract-call", rev = "3b1a219914b4905ac6c65d969faaef73c479c0c3", package = "sp1-cc-host-executor" }
 lru = "0.13"
 tokio = { version = "1", features = ["rt"] }
 tracing = "0.1"

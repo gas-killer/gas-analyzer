@@ -16,4 +16,4 @@ hex = "0.4"
 sha2 = "0.10"
 anyhow = "1.0.98"
 tracing = "0.1"
-sp1-cc-client-executor = { git = "https://github.com/gas-killer/sp1-contract-call", rev = "35c76b32ea933d8b9d65a158b3b75e0485f6d857", package = "sp1-cc-client-executor", optional = true }
+sp1-cc-client-executor = { git = "https://github.com/gas-killer/sp1-contract-call", rev = "3b1a219914b4905ac6c65d969faaef73c479c0c3", package = "sp1-cc-client-executor", optional = true }
