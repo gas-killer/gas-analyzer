@@ -1,7 +1,8 @@
 [workspace]
 resolver = "3"
+# crates/anvil is out of the build until it moves off foundry (#291).
+exclude = ["crates/anvil"]
 members = [
-    "crates/anvil",
     "crates/cli",
     "crates/core",
     "crates/evmsketch",

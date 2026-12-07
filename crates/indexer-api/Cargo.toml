@@ -8,10 +8,10 @@ gas-analyzer-core = { path = "../core" }
 gas-analyzer-rpc = { path = "../rpc" }
 gas-analyzer-evmsketch = { path = "../evmsketch" }
 indexer-rpc = { path = "../indexer-rpc" }
-alloy = { version = "1.0.37", features = ["rpc", "rpc-types"] }
-alloy-eips = "1.0.37"
-alloy-provider = { version = "1.0.37", features = ["debug-api"] }
-alloy-rpc-types = "1.0.37"
+alloy = { version = "2.5.0", features = ["rpc", "rpc-types"] }
+alloy-eips = "2.5.0"
+alloy-provider = { version = "2.5.0", features = ["debug-api"] }
+alloy-rpc-types = "2.5.0"
 async-trait = "0.1"
 hex = "0.4"
 serde = { version = "1.0.219", features = ["derive"] }

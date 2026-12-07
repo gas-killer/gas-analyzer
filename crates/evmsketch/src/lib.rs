@@ -13,7 +13,7 @@ use alloy::rpc::types::trace::geth::{CallFrame, DiffMode};
 use alloy_eips::BlockId;
 use alloy_eips::BlockNumberOrTag;
 use alloy_genesis::ChainConfig;
-use alloy_hardforks::{EthereumChainHardforks, EthereumHardfork, EthereumHardforks, ForkCondition};
+use alloy_hardforks::{EthereumChainHardforks, EthereumHardfork, ForkCondition};
 use alloy_provider::Provider;
 use alloy_provider::RootProvider;
 use alloy_provider::ext::DebugApi;
@@ -21,7 +21,7 @@ use alloy_provider::network::{AnyNetwork, Ethereum};
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use lru::LruCache;
-use reth_primitives::EthPrimitives;
+use reth_ethereum_primitives::EthPrimitives;
 use revm::database::CacheDB;
 use revm::primitives::hardfork::SpecId;
 use sp1_cc_client_executor::{ContractCalldata, ContractInput};
@@ -109,28 +109,6 @@ fn gnosis_hardforks() -> EthereumChainHardforks {
             ForkCondition::Timestamp(1_746_021_820),
         ),
     ])
-}
-
-/// Whether the chain runs Glamsterdam at `timestamp`. This revm predates it, so such blocks are
-/// priced under Osaka: the state-update program is unaffected, but gas figures and gas-sensitive
-/// execution can differ from the chain (#217). Glamsterdam's execution fork is `Amsterdam`, which
-/// only Sepolia schedules today; mainnet and `gnosis_hardforks()` don't.
-fn runs_unsupported_hardfork(hardforks: &EthereumChainHardforks, timestamp: u64) -> bool {
-    hardforks.is_amsterdam_active_at_timestamp(timestamp)
-}
-
-fn warn_if_unsupported_hardfork(chain_id: u64, hardforks: &EthereumChainHardforks, timestamp: u64) {
-    // Once per process, not per chain: every build on a post-fork chain would otherwise repeat it.
-    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if runs_unsupported_hardfork(hardforks, timestamp)
-        && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
-    {
-        tracing::warn!(
-            chain_id,
-            "chain runs Glamsterdam but this revm predates it; pricing under Osaka, so gas \
-             estimates and gas-sensitive execution may differ from the chain"
-        );
-    }
 }
 
 mod local_scan;
@@ -501,7 +479,6 @@ impl EvmSketchExecutorBuilder {
 
         let header = sketch.anchor.header();
         let spec = alloy_evm::spec(&hardforks, header);
-        warn_if_unsupported_hardfork(chain_id, &hardforks, header.timestamp);
 
         Ok(EvmSketchExecutor {
             sketch,
@@ -1628,7 +1605,7 @@ async fn local_observation<P: Provider + DebugApi>(
         async {
             // The values the node gives the call, which can differ from the block's header.
             let node_env = gas_analyzer_rpc::get_simulated_env_with_profile(
-                provider, tx_request, block, profile,
+                provider, tx_request, block, profile, node_spec,
             )
             .await
             .map_err(ReplayFetch::Probe)?;
@@ -1653,20 +1630,8 @@ async fn local_observation<P: Provider + DebugApi>(
             return None;
         }
     };
-    // The fork the node ran the call under, from the block it ran it in. A chain the analyzer has
-    // no fork schedule for runs under revm's default; a fork that changed what the call did would
-    // show up as a divergence.
-    let spec = chain_id_to_genesis_and_spec(node_env.chain_id)
-        .map(|(_, hardforks)| {
-            alloy_evm::spec_by_timestamp_and_block_number(
-                &hardforks,
-                node_env.timestamp,
-                node_env.number,
-            )
-        })
-        .unwrap_or_default();
     let env = local_scan::ScanEnv {
-        spec,
+        spec: node_spec(&node_env),
         node: node_env,
     };
     let (diff, frame, tx) = (diff.clone(), frame.clone(), tx_request.clone());
@@ -1689,6 +1654,21 @@ async fn local_observation<P: Provider + DebugApi>(
             None
         }
     }
+}
+
+/// The fork the node ran a call under, from the block it ran it in. A chain the analyzer has no
+/// fork schedule for runs under revm's default; a fork that changed what the call did would show
+/// up as a divergence, and one that changed its intrinsic cost as a failed probe.
+fn node_spec(node_env: &gas_analyzer_rpc::SimulatedEnv) -> SpecId {
+    chain_id_to_genesis_and_spec(node_env.chain_id)
+        .map(|(_, hardforks)| {
+            alloy_evm::spec_by_timestamp_and_block_number(
+                &hardforks,
+                node_env.timestamp,
+                node_env.number,
+            )
+        })
+        .unwrap_or_default()
 }
 
 /// Which of the local replay's requests failed: a probe failure says the endpoint can't serve the
@@ -2746,20 +2726,21 @@ mod tests {
         );
     }
 
-    /// Sepolia's first Glamsterdam block (11_856_337) has timestamp 1_791_294_816. Mainnet has no
-    /// activation scheduled, so the warning must stay silent there until one is.
+    /// Sepolia's first Glamsterdam block (11_856_337) has timestamp 1_791_294_816: from there it
+    /// runs Amsterdam, which mainnet hasn't scheduled. Before revm 43 that block resolved to Osaka.
     #[test]
-    fn test_unsupported_hardfork_detects_sepolia_glamsterdam() {
+    fn test_sepolia_glamsterdam_resolves_to_amsterdam() {
         const SEPOLIA_GLAMSTERDAM: u64 = 1_791_294_816;
+        const BLOCK: u64 = 11_856_337;
         let (_, sepolia) = chain_id_to_genesis_and_spec(SEPOLIA_CHAIN_ID).unwrap();
         let (_, mainnet) = chain_id_to_genesis_and_spec(MAINNET_CHAIN_ID).unwrap();
+        let spec = |hf: &EthereumChainHardforks, timestamp| {
+            alloy_evm::spec_by_timestamp_and_block_number(hf, timestamp, BLOCK)
+        };
 
-        assert!(!runs_unsupported_hardfork(
-            &sepolia,
-            SEPOLIA_GLAMSTERDAM - 1
-        ));
-        assert!(runs_unsupported_hardfork(&sepolia, SEPOLIA_GLAMSTERDAM));
-        assert!(!runs_unsupported_hardfork(&mainnet, SEPOLIA_GLAMSTERDAM));
+        assert_eq!(spec(&sepolia, SEPOLIA_GLAMSTERDAM - 1), SpecId::OSAKA);
+        assert_eq!(spec(&sepolia, SEPOLIA_GLAMSTERDAM), SpecId::AMSTERDAM);
+        assert_ne!(spec(&mainnet, SEPOLIA_GLAMSTERDAM), SpecId::AMSTERDAM);
     }
 
     /// Gnosis Cancun activated at 1_710_181_820 — ~156 s before mainnet
@@ -3736,8 +3717,10 @@ mod tests {
             /// unbounded-profile tests need so `debug_traceCall` honors the lifted tx gas limit
             /// instead of clamping to the 30M default.
             ///
-            /// Pinned to Osaka unless `extra_args` names a `--hardfork`, so gas figures don't move
-            /// with the installed foundry's default fork (CI pins 1.8.5; local installs drift).
+            /// Pinned to Amsterdam unless `extra_args` names a `--hardfork`, so gas figures don't
+            /// move with the installed foundry's default fork (CI pins 1.9.0, on the same revm as
+            /// the analyzer; local installs drift). Amsterdam because the tests run Sepolia's chain
+            /// id at today's timestamps, which the estimator prices under Amsterdam.
             async fn spawn_with(extra_args: &[&str]) -> LocalAnvil {
                 // Grab a free port, release it, and hand it to anvil. The tiny
                 // reuse window is acceptable for tests.
@@ -3752,7 +3735,7 @@ mod tests {
                     .args(if extra_args.contains(&"--hardfork") {
                         &[][..]
                     } else {
-                        &["--hardfork", "osaka"][..]
+                        &["--hardfork", "amsterdam"][..]
                     })
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -3930,11 +3913,10 @@ mod tests {
         /// default 31337 has no genesis or hardfork schedule to anchor a `SpecId` against.
         /// Tests that stop at extraction do not need this; ones that go through the estimate do.
         ///
-        /// Like every [`LocalAnvil`], it runs Osaka, the fork the estimator prices Sepolia under
-        /// (see `runs_unsupported_hardfork`). The pin matters most here: with chain id 11155111,
-        /// anvil's default follows Sepolia's schedule, which from foundry 1.9 includes Amsterdam.
-        /// Its state-creation repricing makes the node charge several times the replay's gas for
-        /// new slots, so a call that fits its gas limit under Osaka runs out of gas on the node.
+        /// Like every [`LocalAnvil`], it runs Amsterdam, the fork the estimator prices Sepolia
+        /// under today. The pin matters here: node and replay must agree on the fork, or
+        /// Amsterdam's state-creation repricing makes one charge several times the other's gas
+        /// for new slots.
         async fn spawn_as_sepolia() -> LocalAnvil {
             spawn_as_sepolia_with(&[]).await
         }

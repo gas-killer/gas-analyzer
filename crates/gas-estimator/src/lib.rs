@@ -23,9 +23,7 @@ use revm::primitives::hardfork::SpecId;
 use revm::state::AccountInfo;
 
 use gas_analyzer_core::encoding::encode_state_updates_to_sol;
-use gas_analyzer_core::heuristic::{
-    BASE_TX_COST, calldata_gas, program_calldata_gas, unpinned_for_pricing,
-};
+use gas_analyzer_core::heuristic::{calldata_gas, program_calldata_gas, unpinned_for_pricing};
 use gas_analyzer_core::nested::FrameProgram;
 use gas_analyzer_core::sim_profile::default_protected_slots;
 use gas_analyzer_core::sim_profile::protected_ranges_well_formed;
@@ -46,6 +44,21 @@ pub(crate) fn effective_tx_gas_limit(gas_limit: u64, spec: SpecId) -> u64 {
     } else {
         gas_limit
     }
+}
+
+/// Intrinsic gas of a call to another account carrying `input`, with no value or access list,
+/// under `spec`. revm's figure, so it follows the fork: a 21,000 base up to Osaka, and from
+/// Amsterdam EIP-2780's 12,000 plus 3,000 for the cold recipient.
+pub fn call_intrinsic_gas(spec: SpecId, input: &[u8]) -> u64 {
+    use revm::context_interface::cfg::gas_params::{Eip2780TxInfo, GasParams};
+    let eip2780 = spec
+        .is_enabled_in(SpecId::AMSTERDAM)
+        .then_some(Eip2780TxInfo {
+            value: U256::ZERO,
+            is_self_transfer: false,
+        });
+    let gas = GasParams::new_spec(spec).initial_tx_gas(input, false, 0, 0, 0, eip2780);
+    gas.initial_regular_gas + gas.initial_state_gas
 }
 
 /// Environment fields for the gas estimation simulation.
@@ -230,7 +243,7 @@ where
             _ => None,
         })
         .map(|check| {
-            let intrinsic = BASE_TX_COST + calldata_gas(&check.data);
+            let intrinsic = call_intrinsic_gas(sim_env.spec, &check.data);
             let outcome = estimator_tx(
                 check.target,
                 reader,
@@ -247,7 +260,7 @@ where
                     .map_err(|e| anyhow!("running the read: {e:?}"))
             });
             match outcome {
-                Ok(outcome) => outcome.result.gas_used().saturating_sub(intrinsic),
+                Ok(outcome) => outcome.result.tx_gas_used().saturating_sub(intrinsic),
                 Err(e) => {
                     tracing::warn!(
                         target = %check.target,
@@ -469,6 +482,7 @@ where
                     nonce: 0,
                     code_hash: hash,
                     code: Some(code),
+                    ..Default::default()
                 },
             );
             hash
@@ -483,6 +497,7 @@ where
             nonce: original_account.nonce,
             code_hash: estimator_hash,
             code: Some(estimator),
+            ..Default::default()
         },
     );
     // EXTCODEHASH reads the stored hash, so a callee checking its caller's codehash sees the
@@ -562,7 +577,7 @@ where
             cfg.disable_balance_check = true;
             cfg.disable_base_fee = true;
             cfg.disable_fee_charge = true;
-            cfg.spec = sim_env.spec;
+            cfg.set_spec_and_mainnet_gas_params(sim_env.spec);
             cfg.chain_id = sim_env.chain_id;
         })
         .modify_block_chained(|block| {
@@ -688,15 +703,15 @@ pub fn observation_mismatch(err: &anyhow::Error) -> Option<ObservationMismatch> 
 /// The estimator run's gas, or why it failed.
 fn estimator_outcome(result: ExecutionResult) -> Result<u64> {
     match result {
-        ExecutionResult::Success { gas_used, .. } => Ok(gas_used),
-        ExecutionResult::Revert { output, gas_used } => {
-            Err(EstimateReverted { gas_used, output }.into())
+        ExecutionResult::Success { gas, .. } => Ok(gas.tx_gas_used()),
+        ExecutionResult::Revert { output, gas, .. } => Err(EstimateReverted {
+            gas_used: gas.tx_gas_used(),
+            output,
         }
-        ExecutionResult::Halt {
-            reason, gas_used, ..
-        } => Err(anyhow!(
+        .into()),
+        ExecutionResult::Halt { reason, gas, .. } => Err(anyhow!(
             "Gas estimation halted (gas: {}): {:?}",
-            gas_used,
+            gas.tx_gas_used(),
             reason
         )),
     }
@@ -1128,7 +1143,8 @@ impl<X> FrameTreeRun<'_, X> {
         Ok(if piece_index == 0 {
             gas
         } else {
-            gas.saturating_sub(BASE_TX_COST)
+            // Later pieces carry no value, so they paid the plain call base.
+            gas.saturating_sub(call_intrinsic_gas(self.sim_env.spec, &[]))
         })
     }
 }
@@ -1208,7 +1224,7 @@ where
             cfg.disable_balance_check = true;
             cfg.disable_base_fee = true;
             cfg.disable_fee_charge = true;
-            cfg.spec = sim_env.spec;
+            cfg.set_spec_and_mainnet_gas_params(sim_env.spec);
             cfg.chain_id = sim_env.chain_id;
         })
         .modify_block_chained(|block| {
@@ -1339,6 +1355,7 @@ mod tests {
                 nonce: 0,
                 code_hash: B256::ZERO,
                 code: None,
+                ..Default::default()
             },
         );
 
@@ -1349,7 +1366,7 @@ mod tests {
                 cfg.disable_balance_check = true;
                 cfg.disable_base_fee = true;
                 cfg.disable_fee_charge = true;
-                cfg.spec = sim_env.spec;
+                cfg.set_spec_and_mainnet_gas_params(sim_env.spec);
                 cfg.chain_id = sim_env.chain_id;
             })
             .modify_block_chained(|block| {
@@ -1691,6 +1708,7 @@ mod tests {
                 nonce: 0,
                 code_hash: B256::ZERO,
                 code: None,
+                ..Default::default()
             },
         );
     }
@@ -1760,7 +1778,7 @@ mod tests {
             "burner should OOG-halt, got {:?}",
             result
         );
-        let gas_used = result.gas_used();
+        let gas_used = result.tx_gas_used();
         assert!(
             gas_used > EIP7825_TX_GAS_CAP,
             "gas burner only used {} gas — replay path is applying the EIP-7825 cap of {}",
@@ -1800,10 +1818,11 @@ mod tests {
                 nonce: 0,
                 code_hash: B256::ZERO,
                 code: Some(runtime),
+                ..Default::default()
             },
         );
 
-        let mut sim_env = sim_env_with_spec(SpecId::GRAY_GLACIER); // pre-Paris
+        let mut sim_env = sim_env_with_spec(SpecId::LONDON); // pre-Paris
         sim_env.difficulty = U256::from(0xdeadbeef_u64);
 
         // Mirror the production replay setup so we directly test the
@@ -1815,7 +1834,7 @@ mod tests {
                 cfg.disable_balance_check = true;
                 cfg.disable_base_fee = true;
                 cfg.disable_fee_charge = true;
-                cfg.spec = sim_env.spec;
+                cfg.set_spec_and_mainnet_gas_params(sim_env.spec);
                 cfg.chain_id = sim_env.chain_id;
             })
             .modify_block_chained(|block| {
@@ -1876,6 +1895,7 @@ mod tests {
                     nonce: 0,
                     code_hash: B256::ZERO,
                     code: Some(runtime.clone()),
+                    ..Default::default()
                 },
             );
             db
@@ -1909,8 +1929,8 @@ mod tests {
         let with_al_results = replay_preceding_transactions(&mut db_with_al, &[tx_no_al], &sim_env)
             .expect("replay with_al");
 
-        let gas_no_al = no_al_results[0].gas_used();
-        let gas_with_al = with_al_results[0].gas_used();
+        let gas_no_al = no_al_results[0].tx_gas_used();
+        let gas_with_al = with_al_results[0].tx_gas_used();
         assert_eq!(
             gas_with_al as i64 - gas_no_al as i64,
             2300,
@@ -2110,6 +2130,7 @@ mod tests {
                 nonce: 1,
                 code_hash: code.hash_slow(),
                 code: Some(code),
+                ..Default::default()
             },
         );
     }

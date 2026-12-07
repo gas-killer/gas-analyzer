@@ -735,6 +735,7 @@ mod tests {
             memory_size: None,
             storage: None,
             refund_counter: None,
+            ..Default::default()
         }
     }
 
@@ -780,6 +781,7 @@ mod tests {
             failed: false,
             return_value: Default::default(),
             struct_logs: logs,
+            ..Default::default()
         };
         compute_state_updates(trace, Some(ORIGIN))
             .unwrap()
@@ -898,6 +900,7 @@ mod tests {
             failed: false,
             return_value: Default::default(),
             struct_logs: logs,
+            ..Default::default()
         }
     }
 
@@ -1307,6 +1310,7 @@ mod tests {
             failed: false,
             return_value: Default::default(),
             struct_logs: vec![mid, last],
+            ..Default::default()
         };
         let extract = compute_state_updates(trace, None).unwrap();
         assert!(extract.state_updates.is_empty());
@@ -1326,6 +1330,7 @@ mod tests {
             failed: false,
             return_value: Default::default(),
             struct_logs: vec![cold, warm],
+            ..Default::default()
         };
         let extract = compute_state_updates(trace, None).unwrap();
         assert_eq!(extract.state_updates.len(), 2);
@@ -1356,6 +1361,7 @@ mod tests {
             failed: false,
             return_value: Default::default(),
             struct_logs: vec![callback],
+            ..Default::default()
         };
         let extract = compute_state_updates(trace, Some(origin)).unwrap();
         assert!(extract.reentered);
@@ -1384,6 +1390,7 @@ mod tests {
             failed: false,
             return_value: Default::default(),
             struct_logs: vec![log],
+            ..Default::default()
         };
 
         // Different target: not re-entry.
@@ -1405,6 +1412,7 @@ mod tests {
             failed: false,
             return_value: Default::default(),
             struct_logs: vec![make_struct_log("STOP", vec![], vec![])],
+            ..Default::default()
         };
         let extract = compute_state_updates(trace, None).unwrap();
         assert_eq!(extract.refund_counter, 0);
@@ -1479,6 +1487,7 @@ mod tests {
             memory_size: None,
             storage: None,
             refund_counter: None,
+            ..Default::default()
         }
     }
 
@@ -1553,6 +1562,7 @@ mod tests {
             gas: 0,
             return_value: Default::default(),
             struct_logs: logs,
+            ..Default::default()
         };
         compute_state_updates_canonical(trace, TARGET_ADDR)
             .expect("canonical extraction")
@@ -1671,6 +1681,7 @@ mod tests {
             gas: 0,
             return_value: alloy_primitives::Bytes::from_static(&[0xab]),
             struct_logs: vec![sstore(1, slot(0xAA), val(1))],
+            ..Default::default()
         };
         let error = ensure_call_succeeded(&trace(true)).expect_err("the call reverted");
         assert!(error.to_string().contains("0xab"), "{error}");
@@ -1730,6 +1741,7 @@ mod tests {
             gas: 0,
             return_value: Default::default(),
             struct_logs: logs.clone(),
+            ..Default::default()
         };
         let legacy = compute_state_updates(trace(), None).expect("legacy");
         let tree = crate::nested::compute_frame_tree_canonical(
@@ -1868,6 +1880,7 @@ mod tests {
             gas: 0,
             return_value: Default::default(),
             struct_logs: logs.clone(),
+            ..Default::default()
         };
         let (_, _, canon_gas) =
             compute_state_updates_canonical(canonical_trace, TARGET_ADDR).expect("canonical");
@@ -1876,6 +1889,7 @@ mod tests {
             gas: 0,
             return_value: Default::default(),
             struct_logs: logs,
+            ..Default::default()
         };
         let legacy_gas = compute_state_updates(legacy_trace, None)
             .expect("legacy")
@@ -1919,6 +1933,7 @@ mod tests {
                 gas: 0,
                 return_value: Default::default(),
                 struct_logs: logs,
+                ..Default::default()
             },
             None,
         )

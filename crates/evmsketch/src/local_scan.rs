@@ -177,6 +177,7 @@ fn replay(
                 .as_ref()
                 .map_or(revm::primitives::KECCAK_EMPTY, Bytecode::hash_slow),
             code,
+            ..Default::default()
         };
         before.insert(*address, (info.balance, info.nonce));
         db.insert_account_info(*address, info);
@@ -203,7 +204,7 @@ fn replay(
         .with_db(&mut db)
         .modify_cfg_chained(|cfg| {
             cfg.chain_id = node.chain_id;
-            cfg.spec = env.spec;
+            cfg.set_spec_and_mainnet_gas_params(env.spec);
             cfg.disable_nonce_check = true;
             cfg.disable_balance_check = true;
             cfg.disable_base_fee = true;
@@ -267,10 +268,10 @@ fn divergence(replay: &Replay, frame: &CallFrame, diff: &DiffMode) -> Option<Str
             "the replay failed where the node's run succeeded: {result:?}"
         ));
     };
-    if U256::from(result.gas_used()) != frame.gas_used {
+    if U256::from(result.tx_gas_used()) != frame.gas_used {
         return Some(format!(
             "the replay used {} gas against the node's {}",
-            result.gas_used(),
+            result.tx_gas_used(),
             frame.gas_used
         ));
     }
@@ -537,15 +538,15 @@ impl<CTX: ContextTr> Inspector<CTX> for ObservationInspector {
     }
 
     fn create(&mut self, _context: &mut CTX, inputs: &mut CreateInputs) -> Option<CreateOutcome> {
-        let kind = match inputs.scheme {
+        let kind = match inputs.scheme() {
             CreateScheme::Create2 { .. } => "CREATE2",
             _ => "CREATE",
         };
         self.calls.push(SeenCall {
             kind,
             to: None,
-            input: inputs.init_code.clone(),
-            value: Some(inputs.value),
+            input: inputs.init_code().clone(),
+            value: Some(inputs.value()),
         });
         self.emitting.push(false);
         None
@@ -621,7 +622,7 @@ mod tests {
     /// The node's frame for a run that matches the replay's gas.
     fn frame_like(replay: &Replay) -> CallFrame {
         CallFrame {
-            gas_used: U256::from(replay.result.gas_used()),
+            gas_used: U256::from(replay.result.tx_gas_used()),
             ..frame()
         }
     }
@@ -710,7 +711,7 @@ mod tests {
         // that changed nothing else compared.
         let replay = replayed("30 31 50 00");
         let node = CallFrame {
-            gas_used: U256::from(replay.result.gas_used() + 1),
+            gas_used: U256::from(replay.result.tx_gas_used() + 1),
             ..frame()
         };
         diverges(judge(&replay, &node, &DiffMode::default()), "gas");

@@ -322,7 +322,8 @@ const ENV_PROBE_ADDRESS: Address = Address::new([
 
 /// Stores `GAS`, `TIMESTAMP`, `NUMBER`, `COINBASE`, `PREVRANDAO`, `GASLIMIT`, `BASEFEE`,
 /// `CHAINID` and `GASPRICE` in nine words and returns them. `GAS` runs first, so the call's gas
-/// limit is what it returns plus the intrinsic 21,000 and its own 2.
+/// limit is what it returns plus the call's intrinsic gas ([`env_probe_intrinsic_gas`]) and
+/// `GAS`'s own 2.
 const ENV_PROBE_CODE: [u8; 43] = [
     0x5a, 0x60, 0x00, 0x52, // GAS
     0x42, 0x60, 0x20, 0x52, // TIMESTAMP
@@ -336,17 +337,27 @@ const ENV_PROBE_CODE: [u8; 43] = [
     0x61, 0x01, 0x20, 0x60, 0x00, 0xf3, // RETURN(0, 0x120)
 ];
 
-/// The probe's intrinsic gas (a call with no data, value or access list) plus `GAS`'s own cost.
-const ENV_PROBE_GAS_BEFORE_READ: u64 = 21_000 + 2;
+/// What `GAS` costs, paid before it reads the gas left.
+const ENV_PROBE_GAS_OPCODE: u64 = 2;
+
+/// The probe's intrinsic gas under `spec`: a call to another account with no data, value or
+/// access list. 21,000 up to Osaka, 15,000 from Amsterdam (EIP-2780).
+pub fn env_probe_intrinsic_gas(spec: revm::primitives::hardfork::SpecId) -> u64 {
+    gas_analyzer_estimator::call_intrinsic_gas(spec, &[])
+}
 
 /// Reads the [`SimulatedEnv`] the node gives `tx_request` at `block` under `profile`, by running a
 /// probe in its place through the same `debug_traceCall` path: same sender, same gas field, same
 /// profile overrides, but no data, value or fee, and the probe's code at a fixed address.
+///
+/// `spec_of` names the fork the node ran the probe under, from the chain, timestamp and number the
+/// probe read; the call's gas limit depends on it through the intrinsic cost.
 pub async fn get_simulated_env_with_profile<P>(
     provider: &P,
     tx_request: &alloy::rpc::types::eth::TransactionRequest,
     block: BlockId,
     profile: SimProfile,
+    spec_of: impl FnOnce(&SimulatedEnv) -> revm::primitives::hardfork::SpecId,
 ) -> Result<SimulatedEnv>
 where
     P: Provider + DebugApi,
@@ -384,19 +395,22 @@ where
     if let Some(error) = frame.error {
         bail!("the environment probe failed: {error}");
     }
-    let env = parse_simulated_env(frame.output.as_ref().map_or(&[][..], |o| o.as_ref()))?;
-    check_probe_gas(&env, frame.gas)?;
+    let (env, intrinsic) = parse_simulated_env(
+        frame.output.as_ref().map_or(&[][..], |o| o.as_ref()),
+        |env| env_probe_intrinsic_gas(spec_of(env)),
+    )?;
+    check_probe_gas(&env, frame.gas, intrinsic)?;
     Ok(env)
 }
 
 /// Checks the gas limit the probe worked out from `GAS` against the one its root frame reports,
 /// `frame_gas`. Clients report either the call's full gas limit there or what was left after the
-/// intrinsic 21,000. Anything else means the node charged gas before the call ran that the
-/// standard intrinsic cost doesn't account for (an L1 data fee, say), which a replay can't
+/// intrinsic cost, `intrinsic`. Anything else means the node charged gas before the call ran
+/// that the fork's intrinsic cost doesn't account for (an L1 data fee, say), which a replay can't
 /// reproduce.
-fn check_probe_gas(env: &SimulatedEnv, frame_gas: U256) -> Result<()> {
+fn check_probe_gas(env: &SimulatedEnv, frame_gas: U256, intrinsic: u64) -> Result<()> {
     let limit = U256::from(env.tx_gas_limit);
-    if frame_gas == limit || frame_gas + U256::from(21_000) == limit {
+    if frame_gas == limit || frame_gas + U256::from(intrinsic) == limit {
         return Ok(());
     }
     bail!(
@@ -405,7 +419,12 @@ fn check_probe_gas(env: &SimulatedEnv, frame_gas: U256) -> Result<()> {
     )
 }
 
-fn parse_simulated_env(output: &[u8]) -> Result<SimulatedEnv> {
+/// Reads the probe's answer, and the intrinsic gas `intrinsic_of` gives for it, which the call's
+/// gas limit is worked out from.
+fn parse_simulated_env(
+    output: &[u8],
+    intrinsic_of: impl FnOnce(&SimulatedEnv) -> u64,
+) -> Result<(SimulatedEnv, u64)> {
     if output.len() != 9 * 32 {
         bail!("the environment probe returned {} bytes", output.len());
     }
@@ -413,10 +432,9 @@ fn parse_simulated_env(output: &[u8]) -> Result<SimulatedEnv> {
     let small = |i: usize, name: &str| -> Result<u64> {
         u64::try_from(word(i)).map_err(|_| anyhow!("the node's {name} doesn't fit in 64 bits"))
     };
-    Ok(SimulatedEnv {
-        tx_gas_limit: small(0, "remaining gas")?
-            .checked_add(ENV_PROBE_GAS_BEFORE_READ)
-            .ok_or_else(|| anyhow!("the call's gas limit overflows"))?,
+    let gas_left = small(0, "remaining gas")?;
+    let mut env = SimulatedEnv {
+        tx_gas_limit: 0,
         timestamp: small(1, "timestamp")?,
         number: small(2, "block number")?,
         coinbase: Address::from_slice(&output[3 * 32 + 12..4 * 32]),
@@ -426,7 +444,12 @@ fn parse_simulated_env(output: &[u8]) -> Result<SimulatedEnv> {
         chain_id: small(7, "chain id")?,
         gas_price: u128::try_from(word(8))
             .map_err(|_| anyhow!("the node's gas price doesn't fit in 128 bits"))?,
-    })
+    };
+    let intrinsic = intrinsic_of(&env);
+    env.tx_gas_limit = gas_left
+        .checked_add(ENV_PROBE_GAS_OPCODE + intrinsic)
+        .ok_or_else(|| anyhow!("the call's gas limit overflows"))?;
+    Ok((env, intrinsic))
 }
 
 /// Simulate a call and return the `callTracer` frame (with logs): the call tree + emitted events.
@@ -500,11 +523,11 @@ where
         tracing_options: GethDebugTracingOptions::mux_tracer(MuxConfig(
             [
                 (
-                    GethDebugBuiltInTracerType::PreStateTracer,
+                    GethDebugBuiltInTracerType::PreStateTracer.into(),
                     Some(prestate_diff_config().into()),
                 ),
                 (
-                    GethDebugBuiltInTracerType::CallTracer,
+                    GethDebugBuiltInTracerType::CallTracer.into(),
                     Some(call_with_log_config().into()),
                 ),
             ]
@@ -597,11 +620,11 @@ fn split_prestate_and_call(trace: GethTrace) -> Result<(DiffMode, CallFrame)> {
     let GethTrace::MuxTracer(MuxFrame(mut frames)) = trace else {
         bail!("expected mux frame, got {trace:?}");
     };
-    let diff = match frames.remove(&GethDebugBuiltInTracerType::PreStateTracer) {
+    let diff = match frames.remove(&GethDebugBuiltInTracerType::PreStateTracer.into()) {
         Some(GethTrace::PreStateTracer(PreStateFrame::Diff(diff))) => diff,
         other => bail!("expected prestate diff frame in mux response, got {other:?}"),
     };
-    let frame = match frames.remove(&GethDebugBuiltInTracerType::CallTracer) {
+    let frame = match frames.remove(&GethDebugBuiltInTracerType::CallTracer.into()) {
         Some(GethTrace::CallTracer(frame)) => frame,
         other => bail!("expected call frame in mux response, got {other:?}"),
     };
@@ -823,6 +846,12 @@ pub async fn resolve_code_hashes<P: Provider>(
 mod tests {
     #[test]
     fn the_environment_probe_reads_what_the_evm_gives_the_call() {
+        for spec in [SpecId::PRAGUE, SpecId::OSAKA, SpecId::AMSTERDAM] {
+            probe_reads_what_the_evm_gives_the_call(spec);
+        }
+    }
+
+    fn probe_reads_what_the_evm_gives_the_call(spec: SpecId) {
         use revm::context::TxEnv;
         use revm::context::result::{ExecutionResult, Output};
         use revm::database::{CacheDB, EmptyDB};
@@ -840,6 +869,7 @@ mod tests {
         let mut evm = Context::mainnet()
             .with_db(&mut db)
             .modify_cfg_chained(|cfg| {
+                cfg.set_spec_and_mainnet_gas_params(spec);
                 cfg.chain_id = 31_337;
                 cfg.disable_balance_check = true;
                 cfg.disable_base_fee = true;
@@ -868,7 +898,9 @@ mod tests {
             panic!("the probe runs");
         };
         assert_eq!(
-            parse_simulated_env(&output).unwrap(),
+            parse_simulated_env(&output, |_| env_probe_intrinsic_gas(spec))
+                .unwrap()
+                .0,
             SimulatedEnv {
                 tx_gas_limit: 1_000_000,
                 timestamp: 34,
@@ -897,19 +929,29 @@ mod tests {
             gas_price: 0,
         };
         // The full limit, or what was left after the intrinsic cost.
-        assert!(check_probe_gas(&env, U256::from(1_000_000)).is_ok());
-        assert!(check_probe_gas(&env, U256::from(979_000)).is_ok());
+        assert!(check_probe_gas(&env, U256::from(1_000_000), 21_000).is_ok());
+        assert!(check_probe_gas(&env, U256::from(979_000), 21_000).is_ok());
+        assert!(check_probe_gas(&env, U256::from(985_000), 15_000).is_ok());
         // Gas charged up front that the intrinsic cost doesn't explain.
-        assert!(check_probe_gas(&env, U256::from(1_200_000)).is_err());
-        assert!(check_probe_gas(&env, U256::from(990_000)).is_err());
+        assert!(check_probe_gas(&env, U256::from(1_200_000), 21_000).is_err());
+        assert!(check_probe_gas(&env, U256::from(990_000), 21_000).is_err());
+        assert!(check_probe_gas(&env, U256::from(979_000), 15_000).is_err());
+    }
+
+    #[test]
+    fn the_probes_intrinsic_gas_follows_the_fork() {
+        assert_eq!(env_probe_intrinsic_gas(SpecId::PRAGUE), 21_000);
+        assert_eq!(env_probe_intrinsic_gas(SpecId::OSAKA), 21_000);
+        assert_eq!(env_probe_intrinsic_gas(SpecId::AMSTERDAM), 15_000);
     }
 
     #[test]
     fn a_probe_answer_of_the_wrong_length_is_an_error() {
-        assert!(parse_simulated_env(&[0; 8 * 32]).is_err());
+        assert!(parse_simulated_env(&[0; 8 * 32], |_| 21_000).is_err());
     }
 
     use super::*;
+    use revm::primitives::hardfork::SpecId;
 
     const CALL_FRAME: &str = r#"{
         "from": "0x004260f8179001930baf7d65a96ae9647ea1dc1d",

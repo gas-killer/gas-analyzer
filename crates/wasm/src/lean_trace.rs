@@ -34,6 +34,7 @@ impl From<LeanFrame> for DefaultFrame {
             return_value: frame.return_value,
             // Same layout, so this collects in place.
             struct_logs: frame.struct_logs.into_iter().map(|log| log.0).collect(),
+            ..Default::default()
         }
     }
 }

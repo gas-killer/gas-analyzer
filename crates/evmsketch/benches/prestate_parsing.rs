@@ -78,6 +78,7 @@ fn synthetic_trace() -> DefaultFrame {
         gas: 0,
         return_value: Bytes::new(),
         struct_logs,
+        ..Default::default()
     }
 }
 

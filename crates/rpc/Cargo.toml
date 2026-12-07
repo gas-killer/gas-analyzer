@@ -6,17 +6,17 @@ edition = "2024"
 [dependencies]
 gas-analyzer-core = { path = "../core" }
 gas-analyzer-estimator = { path = "../gas-estimator" }
-alloy = { version = "1.0.37", features = ["rpc", "rpc-types", "transports"] }
-alloy-eips = "1.0.37"
-alloy-json-rpc = "1"
-alloy-provider = { version = "1.0.37", features = ["debug-api"] }
-alloy-rpc-types = "1.0.37"
-revm = { version = "31.0.1", default-features = false, features = ["std"] }
+alloy = { version = "2.5.0", features = ["rpc", "rpc-types", "transports"] }
+alloy-eips = "2.5.0"
+alloy-json-rpc = "2.5.0"
+alloy-provider = { version = "2.5.0", features = ["debug-api"] }
+alloy-rpc-types = "2.5.0"
+revm = { version = "43.0.3", default-features = false, features = ["std"] }
 anyhow = "1.0.98"
 futures = "0.3"
 serde_json = "1"
 tracing = "0.1"
 
 [dev-dependencies]
-alloy-transport = "1"
+alloy-transport = "2.5.0"
 tokio = { version = "1", features = ["macros", "rt"] }

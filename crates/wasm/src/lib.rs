@@ -287,6 +287,7 @@ impl Replay {
                     nonce: account.nonce.unwrap_or_default(),
                     code_hash,
                     code,
+                    ..Default::default()
                 },
             );
             seeds.storage.insert(address, account.storage);

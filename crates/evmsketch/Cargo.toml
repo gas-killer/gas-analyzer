@@ -7,41 +7,41 @@ edition = "2024"
 heap-profile = []
 
 [dependencies]
-alloy = { version = "1.0.37", features = ["rpc", "rpc-types"] }
-alloy-eips = "1.0.37"
-alloy-evm = "0.25"
-alloy-genesis = "1"
+alloy = { version = "2.5.0", features = ["rpc", "rpc-types"] }
+alloy-eips = "2.5.0"
+alloy-evm = "0.39"
+alloy-genesis = "2.5.0"
 alloy-hardforks = "0.4"
-alloy-json-rpc = "1"
-alloy-provider = { version = "1.0.37", features = ["debug-api"] }
+alloy-json-rpc = "2.5.0"
+alloy-provider = { version = "2.5.0", features = ["debug-api"] }
 anyhow = "1.0.98"
 colorchoice = "1"
 futures = "0.3"
 gas-analyzer-core = { path = "../core" }
 gas-analyzer-estimator = { path = "../gas-estimator" }
 gas-analyzer-rpc = { path = "../rpc" }
-reth-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v1.9.1" }
-revm = { version = "31.0.1" }
-revm-inspectors = "0.32"
-sp1-cc-client-executor = { git = "https://github.com/BreadchainCoop/sp1-contract-call", rev = "78ca0fa8c2df70e0f4c872301a932a3dd40e69bd", package = "sp1-cc-client-executor" }
-sp1-cc-host-executor = { git = "https://github.com/BreadchainCoop/sp1-contract-call", rev = "78ca0fa8c2df70e0f4c872301a932a3dd40e69bd", package = "sp1-cc-host-executor" }
+reth-ethereum-primitives = { git = "https://github.com/paradigmxyz/reth", tag = "v2.7.0" }
+revm = { version = "43.0.3" }
+revm-inspectors = "0.44"
+sp1-cc-client-executor = { git = "https://github.com/gas-killer/sp1-contract-call", rev = "35c76b32ea933d8b9d65a158b3b75e0485f6d857", package = "sp1-cc-client-executor" }
+sp1-cc-host-executor = { git = "https://github.com/gas-killer/sp1-contract-call", rev = "35c76b32ea933d8b9d65a158b3b75e0485f6d857", package = "sp1-cc-host-executor" }
 lru = "0.13"
 tokio = { version = "1", features = ["rt"] }
 tracing = "0.1"
 url = "2.5.4"
 
 [dev-dependencies]
-alloy-consensus = "1"
+alloy-consensus = "2.5.0"
 alloy-hardforks = "0.4"
-alloy-rpc-client = "1"
-alloy-rpc-types = "1.0.37"
-alloy-signer = "1"
-alloy-signer-local = "1"
-alloy-transport = "1"
+alloy-rpc-client = "2.5.0"
+alloy-rpc-types = "2.5.0"
+alloy-signer = "2.5.0"
+alloy-signer-local = "2.5.0"
+alloy-transport = "2.5.0"
 criterion   = { version = "0.5", features = ["html_reports", "async_tokio"] }
 dhat        = "0.3"
 pprof       = { version = "0.15", features = ["flamegraph", "criterion", "frame-pointer", "prost-codec"] }
-revm        = { version = "31.0.1", features = ["serde"] }
+revm        = { version = "43.0.3", features = ["serde"] }
 serde       = { version = "1", features = ["derive"] }
 serde_json  = "1"
 sha2        = "0.10"
