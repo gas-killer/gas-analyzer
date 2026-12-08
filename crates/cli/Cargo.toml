@@ -8,6 +8,8 @@ name = "gas-analyzer-cli"
 path = "src/main.rs"
 
 [dependencies]
+# Only to pick its crypto backend at startup: alloy 2 brings aws-lc-rs beside ring, so rustls has no default.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 gas-analyzer-core = { path = "../core" }
 gas-analyzer-rpc = { path = "../rpc" }
 alloy = { version = "2.5.0", features = ["rpc", "rpc-types"] }

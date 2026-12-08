@@ -160,6 +160,10 @@ fn parse_args_from(args: &[String]) -> CliArgs {
 
 #[tokio::main]
 async fn main() {
+    // Both of rustls's crypto backends are compiled in (alloy 2's reqwest enables aws-lc-rs, ours
+    // ring), so it picks no default and the first TLS connection would panic. Errs only if one
+    // is already installed.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     dotenv::dotenv().ok();
     let cli_args = parse_args();
 
