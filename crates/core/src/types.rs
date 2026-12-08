@@ -1,7 +1,6 @@
 //! Core types for state updates and ABI definitions.
 //!
-//! This module contains the shared type definitions used by both
-//! Anvil and EvmSketch implementations.
+//! This module contains the shared type definitions.
 
 use alloy_sol_types::sol;
 

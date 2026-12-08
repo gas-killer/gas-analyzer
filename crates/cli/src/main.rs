@@ -73,6 +73,7 @@ struct CliArgs {
     /// Arguments were given but did not form a command (`cli t` with no hash, `cli x <HASH>`).
     /// Distinct from no arguments at all, which just asks for the usage text.
     unrecognized: bool,
+    /// `--anvil`/`--legacy`, kept only to refuse them: the anvil backend was removed.
     use_anvil: bool,
     debug: bool,
     /// `--owned`: contracts priced as if they had integrated the SDK alongside the root.
@@ -84,7 +85,7 @@ fn parse_args() -> CliArgs {
 }
 
 fn parse_args_from(args: &[String]) -> CliArgs {
-    // Check for --anvil flag
+    // The removed anvil backend's flags: refused rather than silently ignored.
     let use_anvil = args.iter().any(|a| a == "--anvil" || a == "--legacy");
 
     // Check for --debug flag
@@ -324,10 +325,14 @@ async fn execute_command(cli_args: CliArgs) -> Result<()> {
                 gas_price: receipt.effective_gas_price,
             };
 
+            if cli_args.use_anvil {
+                anyhow::bail!(
+                    "the anvil backend was removed; \
+                     the EvmSketch backend needs no flag"
+                );
+            }
+
             if !owned.is_empty() {
-                if cli_args.use_anvil {
-                    anyhow::bail!("--owned runs on the EvmSketch backend; drop --anvil");
-                }
                 #[cfg(feature = "evmsketch")]
                 return what_if::run(what_if::Inputs {
                     provider: &provider,
@@ -346,13 +351,6 @@ async fn execute_command(cli_args: CliArgs) -> Result<()> {
                 .await;
                 #[cfg(not(feature = "evmsketch"))]
                 anyhow::bail!("--owned needs the evmsketch feature");
-            }
-
-            if cli_args.use_anvil {
-                anyhow::bail!(
-                    "the anvil backend is out of the build while it moves off foundry \
-                     (gas-analyzer#291); the default EvmSketch backend needs no flag"
-                );
             }
 
             // Default: Use EvmSketch
@@ -663,7 +661,7 @@ fn usage() -> String {
          {} Price the transaction as a nested settlement in which these\n           \
          contracts, beside the root, had integrated the SDK\n\
          \nExamples:\n\n  \
-         # Default (EvmSketch - Anvil-free):\n  \
+         # Default:\n  \
          cargo run -- t <TX_HASH>\n\n  \
          # What the root and C would have saved together as one nested tree:\n  \
          cargo run -- t <TX_HASH> --owned <C_ADDRESS>\n\n  \

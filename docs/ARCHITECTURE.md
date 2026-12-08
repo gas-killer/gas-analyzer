@@ -105,7 +105,7 @@ flowchart TB
 
 ## 2. Component map (crates)
 
-Rust workspace. The original gas-analyzer crates (`core`, `gas-estimator`, `rpc`, `evmsketch`, `anvil`, `cli`, `wasm`) are the analysis library; the six `indexer-*` crates wrap them into a service.
+Rust workspace. The original gas-analyzer crates (`core`, `gas-estimator`, `rpc`, `evmsketch`, `cli`, `wasm`) are the analysis library; the six `indexer-*` crates wrap them into a service.
 
 | Crate | Role | Deployed? |
 |---|---|---|
@@ -113,7 +113,6 @@ Rust workspace. The original gas-analyzer crates (`core`, `gas-estimator`, `rpc`
 | `gas-estimator` | revm-based gas measurement, DB-agnostic (works on RPC-backed or empty state). | lib |
 | `rpc` (`gas-analyzer-rpc`) | alloy helpers: fetch trace, compute state updates from a tx, fetch preceding txs. | lib |
 | `evmsketch` | The measured-estimation backend: pins block state, replays, runs the estimator contract. **Mainnet-spec only.** | lib |
-| `anvil` | Legacy local-fork backend (CLI only). | lib |
 | `indexer-rpc` | Global token-bucket **rate limiter** + bounded concurrency + retry helpers + per-method weights. | lib |
 | `indexer-api` | Thin orchestration layer: `analyze_tx(hash) → AnalysisReport`. **The only code that touches gas-analyzer internals.** | lib |
 | `indexer-store` | Postgres schema (sqlx migrations) + `Store` API + the materialized views. | lib |

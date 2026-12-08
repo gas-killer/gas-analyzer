@@ -4,12 +4,11 @@ Compute state update instructions for gas killer application and estimate gas sa
 
 This repository contains two surfaces:
 
-- **CLI / library** (`crates/{core,gas-estimator,rpc,evmsketch,anvil,cli,wasm}`) — the original one-shot analyzer. See sections below.
+- **CLI / library** (`crates/{core,gas-estimator,rpc,evmsketch,cli,wasm}`) — the original one-shot analyzer. See sections below.
 - **Indexer service** (`crates/indexer-{api,rpc,store,resolver,service,web}`) — a persistent block-by-block indexer that pipes per-tx gas-savings into Postgres, plus a purpose-built `indexer-web` UI (axum + askama + htmx) on port 3000 for BD dashboards and admin actions. Architecture, deployment, and known limitations: [`docs/INDEXER.md`](docs/INDEXER.md).
 
 ## Implementation Notes
-- Default mode uses EvmSketch for Anvil-free transaction simulation
-- Legacy Anvil mode available via `--anvil` flag for precise gas estimation
+- Transactions are simulated with EvmSketch (sp1-contract-call), with no local node
 - Note: Real blockchain traces may differ due to other transactions in block
 - Ignores transactions that 
    - are below the gas limit
@@ -88,29 +87,6 @@ On a local anvil, start it with `--steps-tracing` or the trace has no steps.
 ```bash
 cargo run -- r path/to/file.json
 ```
-
-### Legacy Anvil Mode
-
-To use the legacy Anvil-based implementation (requires running Anvil, provides precise gas estimates):
-
-```bash
-# Build with anvil feature
-cargo build --features anvil
-
-# Run with --anvil flag
-cargo run --features anvil -- --anvil t 0x9add9d0f26bc6d867c1d6d41dda6287d9721a377cea42440250884f76d2a0fa7
-```
-
-### Block Analysis (Anvil only)
-
-Block analysis requires Anvil for generating detailed reports:
-
-```bash
-cargo run --features anvil -- b 0x386725b93d39849e06d42c52b6ed492d98459f12db1f6c124ab483f5e7a64375
-cargo run --features anvil -- b latest
-```
-
-The analysis report is written to the `OUTPUT_FILE`.
 
 ## Solidity Contracts
 
