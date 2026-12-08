@@ -73,7 +73,7 @@ struct CliArgs {
     /// Arguments were given but did not form a command (`cli t` with no hash, `cli x <HASH>`).
     /// Distinct from no arguments at all, which just asks for the usage text.
     unrecognized: bool,
-    /// `--anvil`/`--legacy`, kept only to refuse them: the anvil backend was removed (#291).
+    /// `--anvil`/`--legacy`, kept only to refuse them: the anvil backend was removed.
     use_anvil: bool,
     debug: bool,
     /// `--owned`: contracts priced as if they had integrated the SDK alongside the root.
@@ -327,7 +327,7 @@ async fn execute_command(cli_args: CliArgs) -> Result<()> {
 
             if cli_args.use_anvil {
                 anyhow::bail!(
-                    "the anvil backend was removed (gas-analyzer#291); \
+                    "the anvil backend was removed; \
                      the EvmSketch backend needs no flag"
                 );
             }
