@@ -289,7 +289,7 @@ These are intentional trade-offs from the "minimal-touch wrapper" choice — the
 
 4. **No proxy resolution in the labeler.** When Etherscan returns a proxy contract (e.g. `FiatTokenProxy`), we use the proxy's `ContractName` and don't follow `Implementation`. Most proxy-fronted contracts have an obvious name (FiatTokenProxy → usd-coin) that the dictionary handles directly, so this is rarely load-bearing. To fix: a follow-up labeler step that fetches the implementation address's `ContractName` and re-runs the dict lookup if the proxy name didn't match.
 
-5. **Library errors still use `anyhow`.** The `feedback_thiserror_internal.md` memory says internal libraries should use `thiserror`. The new indexer crates do; the existing gas-analyzer crates still use `anyhow` because we agreed not to touch them. To fix: a separate refactor PR that migrates `gas-analyzer-{core,rpc,evmsketch,anvil,gas-estimator}` to typed errors.
+5. **Library errors still use `anyhow`.** The `feedback_thiserror_internal.md` memory says internal libraries should use `thiserror`. The new indexer crates do; the existing gas-analyzer crates still use `anyhow` because we agreed not to touch them. To fix: a separate refactor PR that migrates `gas-analyzer-{core,rpc,evmsketch,gas-estimator}` to typed errors.
 
 6. **Per-worker rate limiter, not global.** With `worker.deploy.replicas: 4`, each worker has its own in-process token bucket. The configured `RPC_RPS_BUDGET` therefore applies *per worker*, not globally. Either set the budget to `total / N`, or move to a Redis-backed shared limiter.
 

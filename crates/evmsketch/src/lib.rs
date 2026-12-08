@@ -1,6 +1,6 @@
 //! EvmSketch-based gas estimation module.
 //!
-//! This module provides Anvil-free gas estimation using sp1-contract-call's
+//! This module provides gas estimation using sp1-contract-call's
 //! EvmSketch for simulating StateChangeHandler execution.
 //!
 //! State updates are extracted using the shared `core::trace` module
@@ -795,7 +795,7 @@ impl GasKillerEvmSketchDefault {
         caller_address: Address,
         state_updates: &[StateUpdate],
     ) -> Result<u64> {
-        // Use block_number - 1 (pre-transaction state), matching the Anvil path.
+        // Use block_number - 1: the state before the transaction.
         let state_block = self.executor.anchor_block_number().saturating_sub(1);
         let simple_db = SimpleRpcDb::new(self.executor.sketch.provider.clone(), state_block);
         let mut cache_db = CacheDB::new(simple_db);
