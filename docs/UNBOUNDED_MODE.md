@@ -201,8 +201,8 @@ boundary. Hence:
 
 ### Fork support (merged)
 
-The mechanism lives in the BreadchainCoop `sp1-contract-call` fork
-([#12](https://github.com/BreadchainCoop/sp1-contract-call/pull/12), merged
+The mechanism lives in the gas-killer `sp1-contract-call` fork
+([#12](https://github.com/gas-killer/sp1-contract-call/pull/12), merged
 into `cancun-v1`). `crates/evmsketch` and `crates/core` pin it by exact
 revision rather than by branch: these crates carry the EVM semantics every
 party re-executes under, so a change to them has to arrive as a reviewed commit
