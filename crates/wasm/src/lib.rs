@@ -697,7 +697,9 @@ fn analyze_extract(
     // Priced as encoded.
     let state_updates: &[StateUpdate] = &program;
     let encoded = encode_state_updates_to_abi(&program);
-    // The pinned reads never run at settlement, so the callees' gas no longer holds them.
+    // The pinned reads never run at settlement, so the callees' gas no longer holds them. Their
+    // gas includes each `STATICCALL`'s own cost, which isn't callee gas, but the code hash check
+    // that pins a read pays a like account access, so the two about cancel.
     let callee_gas_total = extract.callee_gas_total.saturating_sub(pinned_gas);
 
     let addr: Address = estimator_address
@@ -733,6 +735,8 @@ fn analyze_extract(
                 Err(_) => {
                     let priced = TraceExtract {
                         state_updates: state_updates.to_vec(),
+                        call_gas_total: extract.call_gas_total.saturating_sub(pinned_gas),
+                        callee_gas_total,
                         ..extract.clone()
                     };
                     (estimate_gas_from_state_updates(&priced), true, false)

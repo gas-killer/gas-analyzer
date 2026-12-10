@@ -793,9 +793,12 @@ pub fn authorities(tx: &alloy::rpc::types::TransactionRequest) -> Vec<Address> {
 /// of its block is the code it ran: since EIP-6780 (Cancun), code that existed before a block can
 /// only be removed by the transaction that created it, so nothing in the block replaced it, and
 /// an account that had no code before the block, or whose code changed in it, falls back to its
-/// check. (Before Cancun a contract could be destroyed and redeployed with other code within a
-/// block, and back again, which this can't see; such code at both ends would still be wrong.)
-/// EIP-7702 delegation designators fall back too, as everywhere.
+/// check. EIP-7702 delegation designators fall back too, as everywhere.
+///
+/// Before Cancun a contract could be destroyed and redeployed with other code within a block, and
+/// back again, so code at both ends proves nothing: in a block whose header has no
+/// `parentBeaconBlockRoot` (Cancun's, which a chain without EIP-6780 lacks too), every read is
+/// checked by running it.
 ///
 /// The code is only fetched for pricing a past transaction, never for a program anyone signs, so
 /// a failed fetch falls back to checking every read rather than failing the analysis.
@@ -824,6 +827,21 @@ pub async fn pin_mined_stateless_reads<P: Provider>(
     };
     if accounts.is_empty() {
         return Ok(0);
+    }
+    let cancun = provider
+        .get_block_by_number(block_number.into())
+        .await
+        .map(|block| block.is_some_and(|b| b.header.parent_beacon_block_root.is_some()));
+    if !matches!(cancun, Ok(true)) {
+        tracing::debug!(
+            block_number,
+            ?cancun,
+            "stateless reads left to be checked by running them: not a Cancun block"
+        );
+        return gas_analyzer_core::observe::pin_stateless_reads(
+            updates,
+            &std::collections::HashMap::new(),
+        );
     }
     let fetched: Result<Vec<_>> = futures::stream::iter(accounts)
         .map(|account| async move {
