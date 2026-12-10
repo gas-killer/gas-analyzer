@@ -1095,6 +1095,65 @@ mod tests {
         );
     }
 
+    fn delegatecall_to(depth: u64, library: Address) -> StructLog {
+        at(
+            "DELEGATECALL",
+            depth,
+            &[
+                U256::from(50_000u64),
+                addr_word(library),
+                U256::ZERO,
+                U256::ZERO,
+                U256::ZERO,
+                U256::ZERO,
+            ],
+        )
+    }
+
+    /// A library the read delegates to reads outside, then reverts, and the read catches it: the
+    /// library's pin goes with its frame, though what it read steered the read. Checked whole.
+    #[test]
+    fn a_read_of_the_target_with_a_failed_library_keeps_its_check() {
+        let logs = reading_itself(
+            vec![
+                delegatecall_to(2, INNER),
+                staticcall_to(3, CALLEE),
+                at("SLOAD", 4, &[U256::ZERO]),
+                returning("RETURN", 4, 0x05),
+                at("ISZERO", 3, &[U256::from(1u64)]),
+                returning("REVERT", 3, 0x01),
+                at("JUMPDEST", 2, &[U256::ZERO]),
+            ],
+            "RETURN",
+            true,
+        );
+        assert_eq!(
+            both_programs(logs, None),
+            stores_around(&[format!("STATICCALL {ORIGIN}")])
+        );
+    }
+
+    /// A write in the read's static context halts its frame. Caught in a library, the legacy walk
+    /// would keep it as a write that never happened (gas-analyzer#178): checked whole instead.
+    #[test]
+    fn a_read_of_the_target_whose_library_wrote_keeps_its_check() {
+        let mut write = at("SSTORE", 3, &[U256::from(7u64), U256::from(70u64)]);
+        write.error = Some("write protection".to_string());
+        let logs = reading_itself(
+            vec![
+                delegatecall_to(2, INNER),
+                write,
+                at("JUMPDEST", 2, &[U256::ZERO]),
+            ],
+            "RETURN",
+            true,
+        );
+        assert_eq!(
+            both_programs(logs, None),
+            stores_around(&[format!("STATICCALL {ORIGIN}")])
+        );
+    }
+
     /// A deployment has no static form, so a read of the target that ran one is checked whole.
     #[test]
     fn a_read_of_the_target_that_creates_keeps_its_check() {

@@ -94,11 +94,14 @@ pub(crate) fn stack_top(log: &StructLog, i: usize) -> Option<U256> {
 /// `STATICCALL` (see [`call_check`]).
 ///
 /// A read qualifies when it opened a frame and returned success, and nothing in its subtree ran
-/// a `CREATE` or `CREATE2` or had a `CALL` or `STATICCALL` fail. A failed read can't always be
-/// checked where it happened (see [`Await::resolve`]), so such a read keeps its own check, as
-/// does a reverted one. `root` is the storage context of the trace's first frame.
+/// a `CREATE` or `CREATE2` or had a frame fail. A failed read can't always be checked where it
+/// happened (see [`Await::resolve`]); a failed frame takes what it pinned with it, though what it
+/// observed may still have steered the read; and the legacy walk keeps a failed `DELEGATECALL`'s
+/// ops, including one that failed for writing in the static context (gas-analyzer#178). So such
+/// a read keeps its own check, as does a reverted one. `root` is the storage context of the
+/// trace's first frame.
 pub(crate) fn self_reads(logs: &[StructLog], root: Address) -> HashSet<usize> {
-    /// An open `CALL` or `STATICCALL`; `read` is set for a read of the caller's own address.
+    /// An open call of any kind; `read` is set for a read of the caller's own address.
     struct Open {
         depth: u64,
         read: Option<usize>,
@@ -169,7 +172,17 @@ pub(crate) fn self_reads(logs: &[StructLog], root: Address) -> HashSet<usize> {
                 disqualify(&mut open);
                 pending = Some((depth, None));
             }
-            "DELEGATECALL" | "CALLCODE" => pending = Some((depth, ctx)),
+            // Tracked for their outcome only: a failed one is rolled back with whatever it
+            // pinned, and the legacy walk would keep its ops anyway (gas-analyzer#178).
+            "DELEGATECALL" | "CALLCODE" => {
+                open.push(Open {
+                    depth,
+                    read: None,
+                    entered: false,
+                    disqualified: false,
+                });
+                pending = Some((depth, ctx));
+            }
             _ => {}
         }
     }
