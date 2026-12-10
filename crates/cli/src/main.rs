@@ -458,9 +458,14 @@ async fn execute_command(cli_args: CliArgs) -> Result<()> {
                 // Use shared trace function from rpc crate
                 use gas_analyzer_rpc::compute_state_updates_from_tx;
 
-                let state_updates_result =
-                    compute_state_updates_from_tx(&provider, tx_hash, original_status, Some(to))
-                        .await;
+                let state_updates_result = compute_state_updates_from_tx(
+                    &provider,
+                    tx_hash,
+                    original_status,
+                    Some(to),
+                    block_number,
+                )
+                .await;
 
                 let (extract, use_fallback) = match state_updates_result {
                     Ok(extract) => (extract, false),
