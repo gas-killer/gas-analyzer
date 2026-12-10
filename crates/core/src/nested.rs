@@ -21,8 +21,8 @@ use sha2::{Digest, Sha256};
 pub use crate::encoding::encode_state_updates_to_abi as encoded_program;
 use crate::heuristic::{BASE_TX_COST, COLD_ACCOUNT_ACCESS_COST};
 use crate::observe::{
-    Await, Deployments, ExitData, PendingRead, call_pin, charge_stateless_read, code_check,
-    dedupe_checks, is_precompile, stack_top, static_check,
+    Await, Deployments, ExitData, PendingRead, call_check, call_pin, charge_stateless_read,
+    code_check, dedupe_checks, is_precompile, self_reads, stack_top, static_check,
 };
 use crate::sim_profile::STATE_TRACKER_SLOT;
 use crate::stateless::StatelessReads;
@@ -512,6 +512,9 @@ struct WalkFrame {
     first_program: usize,
     /// The op in the caller's output this frame's outcome pins.
     pin: Option<Await>,
+    /// Inside a read of the program's own contract that runs as part of the program, where a
+    /// `CALL` is checked as a read (see `call_check`).
+    in_static: bool,
 }
 
 struct PendingFrame {
@@ -525,6 +528,7 @@ struct PendingFrame {
     call_gas_cost: u64,
     /// The op in the caller's output the call's outcome pins.
     pin: Option<Await>,
+    in_static: bool,
 }
 
 /// The canonical storage image of `target` visible right now: every open frame's journal
@@ -802,6 +806,7 @@ fn split_frame_tree(
         nested_start_gas: None,
         first_program: 0,
         pin: None,
+        in_static: false,
     }];
     let mut pending: Option<PendingFrame> = None;
     let mut exits = ExitData::default();
@@ -811,6 +816,7 @@ fn split_frame_tree(
     // that are, those whose callee ran stateless code are pinned by that code.
     let usage = Usage::of(&trace.struct_logs);
     let stateless = StatelessReads::of_used(&trace.struct_logs, &usage);
+    let inlined_reads = self_reads(&trace.struct_logs, root);
 
     for (log_index, struct_log) in trace.struct_logs.into_iter().enumerate() {
         let depth = struct_log.depth;
@@ -852,6 +858,7 @@ fn split_frame_tree(
                     nested_start_gas: p.nested_start_gas,
                     first_program,
                     pin: p.pin,
+                    in_static: p.in_static,
                 });
             } else {
                 if p.nested_start_gas.is_some() {
@@ -1084,6 +1091,7 @@ fn split_frame_tree(
                         nested_start_gas: None,
                         call_gas_cost: 0,
                         pin: None,
+                        in_static: frames[idx].in_static,
                     });
                 }
             }
@@ -1096,6 +1104,28 @@ fn split_frame_tree(
                     let callee = stack
                         .get(stack.len().wrapping_sub(2))
                         .map(|v| Address::from_word((*v).into()));
+                    // A used read of the program's own contract runs as part of the program, as
+                    // a `DELEGATECALL` would: its own-storage reads are the frame's computation,
+                    // and what it reads outside is pinned inside it (see `self_reads`).
+                    if let Some(program) = cur_program
+                        && callee == Some(programs[program].target)
+                        && usage.used(log_index)
+                        && inlined_reads.contains(&log_index)
+                    {
+                        pending = Some(PendingFrame {
+                            parent_depth: depth,
+                            storage_ctx: callee,
+                            program: cur_program,
+                            emitted_view: frames[idx].emitted_view.clone(),
+                            emitted_call_gas: None,
+                            emitted_create: false,
+                            nested_start_gas: None,
+                            call_gas_cost: 0,
+                            pin: None,
+                            in_static: true,
+                        });
+                        continue;
+                    }
                     // A read an emitting frame makes and uses is pinned where it happens. Its
                     // callee runs code, which can read the target, so the target's storage is
                     // brought to the canonical image first, as at a `CALL`.
@@ -1133,6 +1163,7 @@ fn split_frame_tree(
                         nested_start_gas: None,
                         call_gas_cost: if checked { struct_log.gas_cost } else { 0 },
                         pin,
+                        in_static: false,
                     });
                 }
             }
@@ -1144,6 +1175,36 @@ fn split_frame_tree(
                 let callee = stack
                     .get(stack.len().wrapping_sub(2))
                     .map(|v| Address::from_word((*v).into()));
+                // In a read of the program's own contract the call is static: checked as a read,
+                // whatever the program does with its result, since settlement doesn't run it as
+                // a call that would have to succeed.
+                if cur_emitting && frames[idx].in_static {
+                    if !op_errored {
+                        let mut pin = None;
+                        if let Some(check) = call_check(&struct_log)? {
+                            flush_slice(&mut frames, &programs);
+                            frames[idx].out.push(check);
+                            pin = Some(Await::Static {
+                                index: frames[idx].out.len() - 1,
+                                stateless: false,
+                            });
+                        }
+                        let checked = pin.is_some();
+                        pending = Some(PendingFrame {
+                            parent_depth: depth,
+                            storage_ctx: callee,
+                            program: None,
+                            emitted_view: BTreeMap::new(),
+                            emitted_call_gas: checked.then_some(struct_log.gas),
+                            emitted_create: false,
+                            nested_start_gas: None,
+                            call_gas_cost: if checked { struct_log.gas_cost } else { 0 },
+                            pin,
+                            in_static: false,
+                        });
+                    }
+                    continue;
+                }
                 let gas_after_opcode = struct_log.gas;
                 let mut next = PendingFrame {
                     parent_depth: depth,
@@ -1155,6 +1216,7 @@ fn split_frame_tree(
                     nested_start_gas: None,
                     call_gas_cost: struct_log.gas_cost,
                     pin: None,
+                    in_static: false,
                 };
                 if cur_emitting && !op_errored {
                     // Boundary: external code is about to observe the current target's
@@ -1256,6 +1318,7 @@ fn split_frame_tree(
                         nested_start_gas: None,
                         call_gas_cost: 0,
                         pin,
+                        in_static: false,
                     });
                 }
             }
@@ -2153,6 +2216,68 @@ mod tests {
             .filter(|u| matches!(u, StateUpdate::StaticCallCheck(_)))
             .count();
         assert_eq!(checks, 1, "{:?}", tree.frames[1].updates);
+    }
+
+    /// A frame whose gas is mostly a 300k read of its own contract (a view it calls on itself)
+    /// settles that read as its own computation, unchecked, so it nests. Checked, the read would
+    /// run again at settlement, cancel what nesting saves, and the frame would stay a `CALL`.
+    #[test]
+    fn a_frame_nests_for_a_read_of_itself() {
+        let mut read = staticcall(2, B);
+        read.gas = 990_000;
+        let logs = vec![
+            sstore(1, slot(1), 10),
+            call(1, 1_000_000, B),
+            sstore(2, slot(5), 50),
+            read,
+            log("SLOAD", 3, 980_000, &[U256::ZERO], 0),
+            exit("RETURN", 3),
+            resume(2, 690_000, true),
+            resume(1, 680_000, true),
+        ];
+        let tree = what_if(logs, &[B]);
+        assert_eq!(tree.frames.len(), 2, "{:?}", tree.frames[0].updates);
+        assert_eq!(kinds(&tree.frames[0].updates), ["STORE", "NESTED"]);
+        assert!(
+            !tree.frames[1]
+                .updates
+                .iter()
+                .any(|u| matches!(u, StateUpdate::StaticCallCheck(_))),
+            "{:?}",
+            tree.frames[1].updates
+        );
+    }
+
+    /// An owned contract a frame calls inside a read of itself runs in that read's static
+    /// context and can write nothing, so the call is checked as a read rather than nested.
+    #[test]
+    fn a_call_in_a_read_of_itself_is_checked_not_nested() {
+        let mut read = staticcall(2, B);
+        read.gas = 990_000;
+        let logs = vec![
+            sstore(1, slot(1), 10),
+            call(1, 1_000_000, B),
+            sstore(2, slot(5), 50),
+            read,
+            call(3, 950_000, C),
+            log("SLOAD", 4, 940_000, &[U256::ZERO], 0),
+            exit("RETURN", 4),
+            resume(3, 700_000, true),
+            exit("RETURN", 3),
+            resume(2, 690_000, true),
+            resume(1, 680_000, true),
+        ];
+        let tree = what_if(logs, &[B, C]);
+        assert_eq!(tree.frames.len(), 2, "{:?}", tree.frames[0].updates);
+        assert!(
+            matches!(
+                tree.frames[1].updates.as_slice(),
+                [StateUpdate::Store(_), StateUpdate::StaticCallCheck(read)]
+                    if read.target == C && read.resultHash == result_hash(true, &data_word())
+            ),
+            "{:?}",
+            tree.frames[1].updates
+        );
     }
 
     /// Two reads that ran the same code settle as one check of it, so they're priced as one.

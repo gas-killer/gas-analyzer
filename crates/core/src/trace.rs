@@ -11,8 +11,8 @@ use alloy_rpc_types::trace::geth::{DefaultFrame, StructLog};
 use anyhow::{Result, bail};
 
 use crate::observe::{
-    Await, Deployments, ExitData, PendingRead, charge_stateless_read, code_check, dedupe_checks,
-    is_precompile, stack_top, static_check,
+    Await, Deployments, ExitData, PendingRead, call_check, charge_stateless_read, code_check,
+    dedupe_checks, is_precompile, self_reads, stack_top, static_check,
 };
 use crate::stateless::StatelessReads;
 use crate::taint::Usage;
@@ -359,6 +359,12 @@ pub fn compute_state_updates(trace: DefaultFrame, origin: Option<Address>) -> Re
     // that are, those whose callee ran stateless code are pinned by that code.
     let usage = Usage::of(&trace.struct_logs);
     let stateless = StatelessReads::of_used(&trace.struct_logs, &usage);
+    // Reads of the target itself, run as part of the program; without the target, none.
+    let inlined_reads = origin
+        .map(|origin| self_reads(&trace.struct_logs, origin))
+        .unwrap_or_default();
+    // The depth an inlined read of the target begins at, while the walk is inside one.
+    let mut static_from: Option<u64> = None;
 
     for (step, struct_log) in trace.struct_logs.into_iter().enumerate() {
         let depth = struct_log.depth;
@@ -449,29 +455,57 @@ pub fn compute_state_updates(trace: DefaultFrame, origin: Option<Address>) -> Re
             call_type_at_depth.remove(&target_depth);
             target_depth = depth;
         }
+        if static_from.is_some_and(|from| depth < from) {
+            static_from = None;
+        }
+
+        // In a read of the target itself the program runs, a `CALL` is static: checked as a
+        // read, whatever the program does with its result, since settlement doesn't run it as a
+        // call that would have to succeed.
+        let static_call = op == "CALL"
+            && static_from.is_some()
+            && depth == target_depth
+            && call_stack.is_empty()
+            && struct_log.error.is_none();
 
         // Reads an emitting frame makes and its effects depend on, pinned where they happen.
-        if matches!(
-            op.as_str(),
-            "STATICCALL"
-                | "BALANCE"
-                | "SELFBALANCE"
-                | "EXTCODEHASH"
-                | "EXTCODESIZE"
-                | "EXTCODECOPY"
-        ) && depth == target_depth
-            && call_stack.is_empty()
-            && struct_log.error.is_none()
-            && usage.used(step)
+        if static_call
+            || matches!(
+                op.as_str(),
+                "STATICCALL"
+                    | "BALANCE"
+                    | "SELFBALANCE"
+                    | "EXTCODEHASH"
+                    | "EXTCODESIZE"
+                    | "EXTCODECOPY"
+            ) && depth == target_depth
+                && call_stack.is_empty()
+                && struct_log.error.is_none()
+                && usage.used(step)
         {
-            if op == "STATICCALL" {
-                if let Some(check) = static_check(&struct_log)? {
+            if op == "STATICCALL" && inlined_reads.contains(&step) {
+                // A read of the target itself runs as part of the program, as a `DELEGATECALL`
+                // would: what it reads outside is pinned inside it (see `self_reads`).
+                target_depth = depth + 1;
+                call_type_at_depth.insert(depth + 1, "DELEGATECALL");
+                static_from.get_or_insert(depth + 1);
+            } else if op == "STATICCALL" || static_call {
+                let check = if static_call {
+                    call_check(&struct_log)?
+                } else {
+                    static_check(&struct_log)?
+                };
+                if let Some(check) = check {
                     state_updates.push(check);
                     let index = state_updates.len() - 1;
                     let call_index_1based = state_updates.len();
                     // A read of stateless code may be pinned by that code instead: its markers
                     // follow the check until a caller resolves one or the other.
-                    let code = stateless.code_of(step);
+                    let code = if static_call {
+                        None
+                    } else {
+                        stateless.code_of(step)
+                    };
                     if let Some(accounts) = code {
                         state_updates.extend(accounts.iter().map(|&account| code_check(account)));
                     }
@@ -497,6 +531,9 @@ pub fn compute_state_updates(trace: DefaultFrame, origin: Option<Address>) -> Re
             {
                 pending_read = Some((depth, read));
             }
+        }
+        if static_call {
+            continue;
         }
 
         if depth == target_depth {
@@ -961,6 +998,118 @@ mod tests {
 
     fn code_pin(account: Address, code: &[u8]) -> String {
         format!("CODEHASH {account} {}", alloy_primitives::keccak256(code))
+    }
+
+    /// The root writes slot 1, reads itself with `inner` running in the read (from depth 2),
+    /// branches on whether it succeeded, then writes slot 2. The read is struct log 1.
+    fn reading_itself(inner: Vec<StructLog>, exit: &str, success: bool) -> Vec<StructLog> {
+        let mut logs = vec![
+            at("SSTORE", 1, &[U256::from(1u64), U256::from(10u64)]),
+            staticcall_to(1, ORIGIN),
+            at("SLOAD", 2, &[U256::ZERO]),
+        ];
+        logs.extend(inner);
+        logs.extend([
+            returning(exit, 2, 0x07),
+            at("ISZERO", 1, &[U256::from(success as u64)]),
+            at("JUMPI", 1, &[U256::from(9u64), U256::ZERO]),
+            at("SSTORE", 1, &[U256::from(2u64), U256::from(20u64)]),
+        ]);
+        logs
+    }
+
+    /// A read of the target's own storage settles like the target's own `SLOAD`s: unchecked,
+    /// so settlement doesn't run it again.
+    #[test]
+    fn a_read_of_the_target_itself_is_not_checked() {
+        let logs = reading_itself(vec![], "RETURN", true);
+        assert_eq!(both_programs(logs, None), stores_around(&[]));
+    }
+
+    /// What a read of the target reads outside it is pinned where it happened, in place of the
+    /// read itself.
+    #[test]
+    fn a_read_of_the_target_pins_what_it_reads_outside() {
+        let logs = reading_itself(
+            vec![
+                staticcall_to(2, CALLEE),
+                at("SLOAD", 3, &[U256::ZERO]),
+                returning("RETURN", 3, 0x05),
+                at("ISZERO", 2, &[U256::from(1u64)]),
+                at("JUMPI", 2, &[U256::from(9u64), U256::ZERO]),
+            ],
+            "RETURN",
+            true,
+        );
+        assert_eq!(
+            both_programs(logs, None),
+            stores_around(&[format!("STATICCALL {CALLEE}")])
+        );
+    }
+
+    /// A read of the target that reverted is checked as a failure, as any other read is.
+    #[test]
+    fn a_reverted_read_of_the_target_keeps_its_check() {
+        let logs = reading_itself(vec![], "REVERT", false);
+        assert_eq!(
+            both_programs(logs, None),
+            stores_around(&[format!("STATICCALL {ORIGIN}")])
+        );
+    }
+
+    /// A `CALL` in a read of the target runs in its static context and changes nothing, so it is
+    /// checked as the read it amounts to, where it happened.
+    #[test]
+    fn a_call_in_a_read_of_the_target_is_checked_as_a_read() {
+        let logs = reading_itself(
+            vec![
+                call_to(2, CALLEE),
+                returning("RETURN", 3, 0x05),
+                at("JUMPDEST", 2, &[U256::from(1u64)]),
+            ],
+            "RETURN",
+            true,
+        );
+        assert_eq!(
+            both_programs(logs, None),
+            stores_around(&[format!("STATICCALL {CALLEE}")])
+        );
+    }
+
+    /// A read that failed can't always be checked where it happened, so a read of the target in
+    /// which one failed is checked whole, as before.
+    #[test]
+    fn a_read_of_the_target_with_a_failed_call_keeps_its_check() {
+        let logs = reading_itself(
+            vec![
+                staticcall_to(2, CALLEE),
+                returning("REVERT", 3, 0x05),
+                at("JUMPDEST", 2, &[U256::ZERO]),
+            ],
+            "RETURN",
+            true,
+        );
+        assert_eq!(
+            both_programs(logs, None),
+            stores_around(&[format!("STATICCALL {ORIGIN}")])
+        );
+    }
+
+    /// A deployment has no static form, so a read of the target that ran one is checked whole.
+    #[test]
+    fn a_read_of_the_target_that_creates_keeps_its_check() {
+        let logs = reading_itself(
+            vec![
+                at("CREATE", 2, &[U256::ZERO, U256::ZERO, U256::ZERO]),
+                at("JUMPDEST", 2, &[U256::ZERO]),
+            ],
+            "RETURN",
+            true,
+        );
+        assert_eq!(
+            both_programs(logs, None),
+            stores_around(&[format!("STATICCALL {ORIGIN}")])
+        );
     }
 
     /// A verifier that only hashes, calls a precompile and returns: pinned by its code, where
