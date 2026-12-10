@@ -652,20 +652,30 @@ fn is_unsupported_tracer(message: &str) -> bool {
 ///
 /// `origin` is the traced transaction's target contract, used for re-entry
 /// detection (see [`TraceExtract::reentered`]); pass `None` to skip it.
+///
+/// `block_number` is the block the transaction was mined in. The code its stateless reads ran is
+/// fetched around it, so that those reads are pinned by code rather than run again (see
+/// [`pin_mined_stateless_reads`]).
 pub async fn compute_state_updates_from_tx<P: Provider + DebugApi>(
     provider: &P,
     tx_hash: FixedBytes<32>,
     status: bool,
     origin: Option<Address>,
+    block_number: u64,
 ) -> Result<TraceExtract> {
     // Primary path: use the historical trace via debug_traceTransaction.
     let trace = get_tx_trace(provider, tx_hash, status).await?;
     let struct_logs_len = trace.struct_logs.len();
     if struct_logs_len > 0 {
         let mut extract = compute_state_updates(trace, origin)?;
+        let pinned_gas =
+            pin_mined_stateless_reads(provider, block_number, &mut extract.state_updates).await?;
+        // A read pinned by its code is never run at settlement: its gas leaves the call gas.
+        extract.call_gas_total = extract.call_gas_total.saturating_sub(pinned_gas);
         // A mined transaction ran after the ones before it in its block, a state no block tag
-        // names: its code reads are left unpinned (stateless reads checked by running them,
-        // code sizes dropped), since code fetched at a block boundary may not be what ran.
+        // names, so the code its `EXTCODESIZE` and `EXTCODECOPY` reads saw can't be fetched: they
+        // are left unpinned (#276). Any stateless read still waiting for code is checked by
+        // running it.
         gas_analyzer_core::observe::drop_unresolved_code_sizes(&mut extract.state_updates)?;
         return Ok(extract);
     }
@@ -772,6 +782,93 @@ pub fn authorities(tx: &alloy::rpc::types::TransactionRequest) -> Vec<Address> {
     out.sort();
     out.dedup();
     out
+}
+
+/// Pin the stateless reads of a transaction mined in `block_number` by the code they ran, where
+/// that code can be known (see [`gas_analyzer_core::observe::pin_stateless_reads`]); every other
+/// stateless read is left to be checked by running it. Returns the gas the pinned reads cost in
+/// the trace.
+///
+/// No block boundary is the state the transaction ran on, but code that is the same at both ends
+/// of its block is the code it ran: since EIP-6780 (Cancun), code that existed before a block can
+/// only be removed by the transaction that created it, so nothing in the block replaced it, and
+/// an account that had no code before the block, or whose code changed in it, falls back to its
+/// check. EIP-7702 delegation designators fall back too, as everywhere.
+///
+/// Before Cancun a contract could be destroyed and redeployed with other code within a block, and
+/// back again, so code at both ends proves nothing: in a block whose header has no
+/// `parentBeaconBlockRoot` (Cancun's, which a chain without EIP-6780 lacks too), every read is
+/// checked by running it.
+///
+/// The code is only fetched for pricing a past transaction, never for a program anyone signs, so
+/// a failed fetch falls back to checking every read rather than failing the analysis.
+pub async fn pin_mined_stateless_reads<P: Provider>(
+    provider: &P,
+    block_number: u64,
+    updates: &mut Vec<StateUpdate>,
+) -> Result<u64> {
+    use futures::{StreamExt, TryStreamExt};
+    /// Enough to overlap round trips without tripping a node's rate limit.
+    const CONCURRENT_FETCHES: usize = 8;
+    // The accounts whose code a stateless read ran; the code size and copy checks aren't pinned.
+    let accounts: std::collections::BTreeSet<Address> = updates
+        .iter()
+        .filter_map(|update| match update {
+            StateUpdate::CodehashCheck(check)
+                if gas_analyzer_core::observe::is_code_marker(update) =>
+            {
+                Some(check.account)
+            }
+            _ => None,
+        })
+        .collect();
+    let Some(before) = block_number.checked_sub(1) else {
+        return Ok(0);
+    };
+    if accounts.is_empty() {
+        return Ok(0);
+    }
+    let cancun = provider
+        .get_block_by_number(block_number.into())
+        .await
+        .map(|block| block.is_some_and(|b| b.header.parent_beacon_block_root.is_some()));
+    if !matches!(cancun, Ok(true)) {
+        tracing::debug!(
+            block_number,
+            ?cancun,
+            "stateless reads left to be checked by running them: not a Cancun block"
+        );
+        return gas_analyzer_core::observe::pin_stateless_reads(
+            updates,
+            &std::collections::HashMap::new(),
+        );
+    }
+    let fetched: Result<Vec<_>> = futures::stream::iter(accounts)
+        .map(|account| async move {
+            let at = |block: u64| async move {
+                provider
+                    .get_code_at(account)
+                    .block_id(BlockId::number(block))
+                    .await
+                    .map_err(|e| anyhow!("fetching the code of {account} at block {block}: {e}"))
+            };
+            let (start, end) = futures::try_join!(at(before), at(block_number))?;
+            Ok((account, (start == end).then_some(start)))
+        })
+        .buffer_unordered(CONCURRENT_FETCHES)
+        .try_collect()
+        .await;
+    let code = match fetched {
+        Ok(fetched) => fetched
+            .into_iter()
+            .filter_map(|(account, code)| Some((account, code?)))
+            .collect(),
+        Err(error) => {
+            tracing::debug!(%error, "stateless reads left to be checked by running them");
+            std::collections::HashMap::new()
+        }
+    };
+    gas_analyzer_core::observe::pin_stateless_reads(updates, &code)
 }
 
 /// Fill in the code hash of every account whose code a program pins but the trace doesn't show,

@@ -950,39 +950,11 @@ pub fn resolve_code_sizes(
     updates: &mut Vec<StateUpdate>,
     code: &HashMap<Address, Bytes>,
 ) -> Result<u64> {
-    // An EIP-7702 delegation designator (`0xef0100 ‖ delegate`) isn't the code that ran: the
-    // delegate's was, which the trace doesn't name, and which the trace may even have deployed.
-    // A read that ran one is checked by running it.
-    let has_code = |account: &Address| code.get(account).is_some_and(pins_code);
-    unpin_reads_where(updates, |markers| {
-        !markers.iter().all(|marker| match marker {
-            StateUpdate::CodehashCheck(check) => has_code(&check.account),
-            _ => false,
-        })
-    })?;
-    // The reads left with markers are pinned by them, so their checks go.
-    let mut pinned = vec![false; updates.len()];
-    let mut pinned_gas = 0u64;
-    for (check, markers) in stateless_reads(updates) {
-        pinned[check] = true;
-        pinned_gas = pinned_gas.saturating_add(read_gas(&updates[markers.start]));
-    }
+    let pinned_gas = pin_stateless_reads(updates, code)?;
     for update in updates.iter_mut() {
         let StateUpdate::CodehashCheck(check) = update else {
             continue;
         };
-        if is_code_marker_hash(check.codehash) {
-            // A marker outside a read (a caller moved it from its check) has nothing to stand
-            // for; never index on it.
-            let Some(bytes) = code.get(&check.account).filter(|bytes| pins_code(bytes)) else {
-                bail!(
-                    "no code fetched for {}, whose code a stateless read ran",
-                    check.account
-                );
-            };
-            check.codehash = keccak256(bytes);
-            continue;
-        }
         if let Some(copy) = CodeCopy::of_marker(check.codehash) {
             let Some(bytes) = code.get(&check.account) else {
                 bail!("no code fetched for {}, read by EXTCODECOPY", check.account);
@@ -1023,6 +995,59 @@ pub fn resolve_code_sizes(
         }
         check.codehash = keccak256(bytes);
     }
+    dedupe_checks(updates);
+    Ok(pinned_gas)
+}
+
+/// The stateless reads' half of [`resolve_code_sizes`]: pin each stateless read whose accounts all
+/// have code in `code` by those code hashes, and drop its `STATICCALL_CHECK`; every other one falls
+/// back to its check (see [`unpin_stateless_reads`]). `code` must be each account's code as of the
+/// state the trace ran on, as for [`resolve_code_sizes`].
+///
+/// Unlike [`resolve_code_sizes`], it leaves the `EXTCODESIZE` and `EXTCODECOPY` checks waiting for
+/// code as they are, for a caller whose code is right for the code a read ran but can't pin those:
+/// a mined transaction's, whose code checks fetched at a block boundary could see another
+/// transaction's EIP-7702 delegation (see [`drop_unresolved_code_sizes`] to drop them).
+///
+/// Returns the gas the pinned reads cost in the trace, as [`resolve_code_sizes`] does.
+pub fn pin_stateless_reads(
+    updates: &mut Vec<StateUpdate>,
+    code: &HashMap<Address, Bytes>,
+) -> Result<u64> {
+    // An EIP-7702 delegation designator (`0xef0100 ‖ delegate`) isn't the code that ran: the
+    // delegate's was, which the trace doesn't name, and which the trace may even have deployed.
+    // A read that ran one is checked by running it.
+    let has_code = |account: &Address| code.get(account).is_some_and(pins_code);
+    unpin_reads_where(updates, |markers| {
+        !markers.iter().all(|marker| match marker {
+            StateUpdate::CodehashCheck(check) => has_code(&check.account),
+            _ => false,
+        })
+    })?;
+    // The reads left with markers are pinned by them, so their checks go.
+    let mut pinned = vec![false; updates.len()];
+    let mut pinned_gas = 0u64;
+    for (check, markers) in stateless_reads(updates) {
+        pinned[check] = true;
+        pinned_gas = pinned_gas.saturating_add(read_gas(&updates[markers.start]));
+    }
+    for update in updates.iter_mut() {
+        let StateUpdate::CodehashCheck(check) = update else {
+            continue;
+        };
+        if !is_code_marker_hash(check.codehash) {
+            continue;
+        }
+        // A marker outside a read (a caller moved it from its check) has nothing to stand for;
+        // never index on it.
+        let Some(bytes) = code.get(&check.account).filter(|bytes| pins_code(bytes)) else {
+            bail!(
+                "no code fetched for {}, whose code a stateless read ran",
+                check.account
+            );
+        };
+        check.codehash = keccak256(bytes);
+    }
     let mut at = 0;
     updates.retain(|_| {
         at += 1;
@@ -1052,6 +1077,48 @@ mod tests {
             storage: None,
             refund_counter: None,
         }
+    }
+
+    /// A mined transaction's caller pins its stateless reads by code, but must leave its code
+    /// size checks for [`drop_unresolved_code_sizes`]: code fetched at a block boundary can be
+    /// right for the one and wrong for the other.
+    #[test]
+    fn pinning_stateless_reads_leaves_code_size_checks_waiting() {
+        let reader = address!("00000000000000000000000000000000000000aa");
+        let sized = address!("00000000000000000000000000000000000000bb");
+        let reader_code = Bytes::from_static(&[0x60, 0x00, 0xf3]);
+        let program = || {
+            vec![
+                StateUpdate::StaticCallCheck(IStateUpdateTypes::StaticCallCheck {
+                    target: reader,
+                    data: Bytes::new(),
+                    resultHash: B256::repeat_byte(1),
+                }),
+                code_check(reader),
+                StateUpdate::CodehashCheck(IStateUpdateTypes::CodehashCheck {
+                    account: sized,
+                    codehash: code_size_marker(2),
+                }),
+            ]
+        };
+        let size_waits = |updates: &[StateUpdate]| {
+            matches!(updates.last(), Some(StateUpdate::CodehashCheck(c))
+                if c.account == sized && marked_size(c.codehash) == Some(2))
+        };
+
+        let mut pinned = program();
+        pin_stateless_reads(&mut pinned, &HashMap::from([(reader, reader_code.clone())])).unwrap();
+        assert_eq!(pinned.len(), 2, "the read's check is gone");
+        assert!(matches!(&pinned[0], StateUpdate::CodehashCheck(c)
+            if c.account == reader && c.codehash == keccak256(&reader_code)));
+        assert!(size_waits(&pinned));
+
+        // Without the reader's code, the read is checked by running it.
+        let mut checked = program();
+        pin_stateless_reads(&mut checked, &HashMap::new()).unwrap();
+        assert_eq!(checked.len(), 2);
+        assert!(matches!(&checked[0], StateUpdate::StaticCallCheck(c) if c.target == reader));
+        assert!(size_waits(&checked));
     }
 
     #[test]

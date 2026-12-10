@@ -223,7 +223,14 @@ impl Analyzer for EvmSketchAnalyzer {
         // an empty state-update list — coercing it to empty produced the bogus
         // flat ~271k estimate.
         let extract = with_retry(&retry_cfg, is_transient_rpc_error, || async {
-            compute_state_updates_from_tx(provider, tx_hash, receipt.status(), Some(to)).await
+            compute_state_updates_from_tx(
+                provider,
+                tx_hash,
+                receipt.status(),
+                Some(to),
+                block_number,
+            )
+            .await
         })
         .await
         .map_err(|e| AnalyzerError::Trace(format!("trace extraction failed: {e}")))?;

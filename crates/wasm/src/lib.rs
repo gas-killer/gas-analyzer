@@ -2,9 +2,9 @@
 // mirror them.
 #![allow(clippy::too_many_arguments)]
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use alloy_primitives::{Address, B256, U256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rpc_types::trace::geth::{AccountState, CallFrame, DefaultFrame, DiffMode};
 use gas_analyzer_core::nested::{
     FrameProgram, NESTING_COST_MODEL_V1, compute_frame_tree_hypothetical, frame_tree_total,
@@ -292,6 +292,15 @@ impl Replay {
             seeds.storage.insert(address, account.storage);
         }
         Ok(seeds)
+    }
+
+    /// Every touched account's code as the transaction found it, for pinning reads by it.
+    fn code(&self) -> HashMap<Address, Bytes> {
+        self.seeds
+            .accounts
+            .iter()
+            .filter_map(|(address, info)| Some((*address, info.code.as_ref()?.original_bytes())))
+            .collect()
     }
 
     fn sim_env(&self, block_number: Option<u64>, value: U256) -> SimEnvOpts {
@@ -668,19 +677,30 @@ fn analyze_extract(
     with_code: &BTreeSet<Address>,
     replay: Option<(&Replay, Address)>,
 ) -> Result<AnalyzeTraceResult, String> {
-    // Priced as encoded: each stateless read checked by running it, without its code markers.
-    // (Size checks still waiting for code stay in, as the pricer leaves checks out anyway.)
-    let mut priced = extract.state_updates.clone();
-    gas_analyzer_core::observe::unpin_stateless_reads(&mut priced)
-        .map_err(|e| format!("Failed to compute state updates: {e}"))?;
-    let state_updates: &[StateUpdate] = &priced;
-
-    let mut program = state_updates.to_vec();
+    // A replay's prestate holds every account the transaction touched with its code as the
+    // transaction found it, the code its stateless reads ran: those reads are pinned by it, as a
+    // settlement fetching code at the traced block would pin them. Without one, each is checked
+    // by running it.
+    let mut program = extract.state_updates.clone();
+    let pinned_gas = match replay {
+        Some((replay, _)) => {
+            gas_analyzer_core::observe::pin_stateless_reads(&mut program, &replay.code())
+        }
+        None => gas_analyzer_core::observe::unpin_stateless_reads(&mut program).map(|()| 0),
+    }
+    .map_err(|e| format!("Failed to compute state updates: {e}"))?;
+    // Code size and copy checks are left unpinned, as for every mined transaction (#276).
     let unpinned_code_reads = addresses(
         drop_unresolved_code_sizes(&mut program)
             .map_err(|e| format!("Failed to compute state updates: {e}"))?,
     );
+    // Priced as encoded.
+    let state_updates: &[StateUpdate] = &program;
     let encoded = encode_state_updates_to_abi(&program);
+    // The pinned reads never run at settlement, so the callees' gas no longer holds them. Their
+    // gas includes each `STATICCALL`'s own cost, which isn't callee gas, but the code hash check
+    // that pins a read pays a like account access, so the two about cancel.
+    let callee_gas_total = extract.callee_gas_total.saturating_sub(pinned_gas);
 
     let addr: Address = estimator_address
         .parse()
@@ -693,10 +713,12 @@ fn analyze_extract(
     // Injected at the consumer itself, the estimator runs the program over the state the
     // transaction started from, so each callee runs its own code, as the consumer's callee.
     let replayed = replay.map(|(replay, consumer)| {
-        let mut cache_db = seeded_db(&replay.seeds)?;
         let sim_env = replay.sim_env(estimate_state_changes_block_number, value);
-        estimate_state_changes_gas(&mut cache_db, consumer, caller, state_updates, &sim_env)
-            .map_err(|e| e.to_string())
+        verified_then_unpinned(&sim_env, |sim_env| {
+            let mut cache_db = seeded_db(&replay.seeds)?;
+            estimate_state_changes_gas(&mut cache_db, consumer, caller, state_updates, sim_env)
+                .map_err(|e| e.to_string())
+        })
     });
     let replay_error = replayed.as_ref().and_then(|r| r.as_ref().err().cloned());
 
@@ -709,10 +731,12 @@ fn analyze_extract(
             let sim_env = sim_env(estimate_state_changes_block_number, value);
             match estimate_state_changes_gas(&mut cache_db, addr, caller, state_updates, &sim_env) {
                 // The callees have no code here, so the simulation charges only the `CALL`s.
-                Ok(gas) => (gas.saturating_add(extract.callee_gas_total), false, false),
+                Ok(gas) => (gas.saturating_add(callee_gas_total), false, false),
                 Err(_) => {
                     let priced = TraceExtract {
                         state_updates: state_updates.to_vec(),
+                        call_gas_total: extract.call_gas_total.saturating_sub(pinned_gas),
+                        callee_gas_total,
                         ..extract.clone()
                     };
                     (estimate_gas_from_state_updates(&priced), true, false)
@@ -731,7 +755,7 @@ fn analyze_extract(
         state_update_count: program.len(),
         skipped_opcodes: skipped,
         reentered: extract.reentered,
-        native_call_gas: extract.callee_gas_total,
+        native_call_gas: callee_gas_total,
         callees_executed,
         replay_error,
         signature_verification_gas: SIGNATURE_VERIFICATION_GAS,
@@ -755,6 +779,22 @@ fn parse_wei(name: &str, wei: Option<&str>) -> Result<U256, String> {
     wei.map_or(Ok(U256::ZERO), |v| {
         v.parse().map_err(|e| format!("Invalid {name} {v:?}: {e}"))
     })
+}
+
+/// Price a program with `price` as settlement runs it: its checks verified, so its reads share one
+/// transaction and a slot or account the first warms is warm for the rest. The replayed prestate
+/// should be the state the trace ran on, but nothing guarantees it, so if the verified run fails,
+/// the program is priced on `sim_env` unpinned instead, each read measured on its own (see
+/// [`SimEnvOpts::verify_observations`]), which also funds the program's value calls.
+fn verified_then_unpinned<T>(
+    sim_env: &SimEnvOpts,
+    price: impl Fn(&SimEnvOpts) -> Result<T, String>,
+) -> Result<T, String> {
+    let verified = SimEnvOpts {
+        verify_observations: true,
+        ..sim_env.clone()
+    };
+    price(&verified).or_else(|_| price(sim_env))
 }
 
 /// The simulation environment for an analysis against `EmptyDB`. `value` is the transaction's
@@ -872,17 +912,20 @@ fn analyze_frame_tree_trace(
     // With the starting state, each frame's target keeps its storage and balance under the injected
     // estimator, and the callees outside the tree run their own code. Both settlements are priced
     // the same way, so their difference stays the nesting alone.
+    // Both run verified, or, if either can't, both unpinned, so the two are priced alike.
     let replayed = replay.map(|replay| {
         let env = replay.sim_env(estimate_state_changes_block_number, value);
-        let price = |settlement: &str, frames: &[FrameProgram]| {
-            let mut cache_db = seeded_db(&replay.seeds)?;
-            estimate_frame_tree_gas(&mut cache_db, frames, caller, value, &env)
-                .map_err(|e| format!("{settlement}: {e}"))
-        };
-        Ok::<_, String>((
-            price("root-only", &root_only.frames)?,
-            price("nested", &nested.frames)?,
-        ))
+        verified_then_unpinned(&env, |env| {
+            let price = |settlement: &str, frames: &[FrameProgram]| {
+                let mut cache_db = seeded_db(&replay.seeds)?;
+                estimate_frame_tree_gas(&mut cache_db, frames, caller, value, env)
+                    .map_err(|e| format!("{settlement}: {e}"))
+            };
+            Ok::<_, String>((
+                price("root-only", &root_only.frames)?,
+                price("nested", &nested.frames)?,
+            ))
+        })
     });
     let replay_error = replayed.as_ref().and_then(|r| r.as_ref().err().cloned());
     let (root_only_gas, frame_gas, root_only_callees, nested_callees, callees_executed) =
