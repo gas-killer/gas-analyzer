@@ -134,6 +134,7 @@ fn warn_if_unsupported_hardfork(chain_id: u64, hardforks: &EthereumChainHardfork
 }
 
 mod local_scan;
+mod read_cache;
 pub mod revert_trace;
 pub mod simple_rpc_db;
 use simple_rpc_db::{SimpleRpcDb, prefetch_slots_into_cache};
@@ -821,15 +822,18 @@ impl GasKillerEvmSketchDefault {
         // Use block_number - 1 (pre-transaction state), matching the Anvil path.
         let state_block = self.executor.anchor_block_number().saturating_sub(1);
         let simple_db = SimpleRpcDb::new(self.executor.sketch.provider.clone(), state_block);
-        let mut cache_db = CacheDB::new(simple_db);
-        let sim_env = self.executor.sim_env();
-        gas_analyzer_estimator::estimate_state_changes_gas(
-            &mut cache_db,
-            contract_address,
-            caller_address,
-            state_updates,
-            &sim_env,
-        )
+        let reads = std::sync::Arc::new(read_cache::ReadCache::new(simple_db));
+        // Priced as `estimate_state_changes_gas_with_preceding` prices it, so the two agree for a
+        // transaction first in its block.
+        verified_then_unpinned(&self.executor.sim_env(), |sim_env| {
+            gas_analyzer_estimator::estimate_state_changes_gas(
+                &mut CacheDB::new(std::sync::Arc::clone(&reads)),
+                contract_address,
+                caller_address,
+                state_updates,
+                sim_env,
+            )
+        })
     }
 
     /// Estimate gas for state changes, replaying preceding transactions first.
@@ -1086,46 +1090,62 @@ pub struct MidBlockState {
     sim_env: SimEnvOpts,
 }
 
+/// Price a historical program with `run`: with its checks first, as settlement runs them, so its
+/// reads share one transaction and a slot or account the first warms is warm for the rest.
+///
+/// The state should be the one the trace ran on, but nothing guarantees it, so if the verified run
+/// fails, the program is priced unpinned on `sim_env` instead, each read measured on its own (see
+/// [`SimEnvOpts::verify_observations`]). That run gets another chance after any failure, not only
+/// a pin that doesn't hold: unpinned, the program also has its value calls funded, which a state
+/// that moved ETH mid-transaction needs. Callers run both over one [`read_cache::ReadCache`], so
+/// the fallback fetches nothing the verified run already did.
+fn verified_then_unpinned<T>(
+    sim_env: &SimEnvOpts,
+    run: impl Fn(&SimEnvOpts) -> Result<T>,
+) -> Result<T> {
+    let verified = SimEnvOpts {
+        verify_observations: true,
+        ..sim_env.clone()
+    };
+    run(&verified).or_else(|error| {
+        tracing::debug!(%error, "the verified estimate failed; pricing the reads one by one");
+        run(sim_env)
+    })
+}
+
 impl MidBlockState {
     /// A fresh layer for one run.
     fn layer(&self) -> CacheDB<std::sync::Arc<CacheDB<SimpleRpcDb>>> {
         CacheDB::new(std::sync::Arc::clone(&self.db))
     }
 
-    /// The environment that runs a program's pins as settlement does.
-    fn verified(&self) -> SimEnvOpts {
-        SimEnvOpts {
-            verify_observations: true,
-            ..self.sim_env.clone()
-        }
+    /// The replayed state's reads, to share between the runs of one estimate.
+    fn shared_reads(
+        &self,
+    ) -> std::sync::Arc<read_cache::ReadCache<std::sync::Arc<CacheDB<SimpleRpcDb>>>> {
+        std::sync::Arc::new(read_cache::ReadCache::new(std::sync::Arc::clone(&self.db)))
     }
 
     /// Gas to apply the flat program `state_updates` from `contract_address`: see
     /// [`gas_analyzer_estimator::estimate_state_changes_gas`].
     ///
-    /// The program runs with its checks first, as settlement runs it: its reads share one
-    /// transaction, so a slot or account the first warms is warm for the rest. The replayed state
-    /// should be the one the trace ran on, but nothing guarantees it, so if a pin doesn't hold, or
-    /// the run fails for any other reason, the program is priced unpinned instead, each read
-    /// measured on its own (see [`SimEnvOpts::verify_observations`]).
+    /// The program runs with its checks first, falling back to pricing them unpinned (see
+    /// [`verified_then_unpinned`]).
     pub fn estimate_state_changes_gas(
         &self,
         contract_address: Address,
         caller_address: Address,
         state_updates: &[StateUpdate],
     ) -> Result<u64> {
-        let estimate = |sim_env: &SimEnvOpts| {
+        let reads = self.shared_reads();
+        verified_then_unpinned(&self.sim_env, |sim_env| {
             gas_analyzer_estimator::estimate_state_changes_gas(
-                &mut self.layer(),
+                &mut CacheDB::new(std::sync::Arc::clone(&reads)),
                 contract_address,
                 caller_address,
                 state_updates,
                 sim_env,
             )
-        };
-        estimate(&self.verified()).or_else(|error| {
-            tracing::debug!(%error, "the verified estimate failed; pricing the reads one by one");
-            estimate(&self.sim_env)
         })
     }
 
@@ -1158,18 +1178,15 @@ impl MidBlockState {
         sender: Address,
         cost: &NestingCostModel,
     ) -> Result<FrameTreeGas> {
-        let estimate = |sim_env: &SimEnvOpts| {
+        let reads = self.shared_reads();
+        let frame_gas = verified_then_unpinned(&self.sim_env, |sim_env| {
             gas_analyzer_estimator::estimate_frame_tree_gas(
-                &mut self.layer(),
+                &mut CacheDB::new(std::sync::Arc::clone(&reads)),
                 frames,
                 sender,
                 self.sim_env.value,
                 sim_env,
             )
-        };
-        let frame_gas = estimate(&self.verified()).or_else(|error| {
-            tracing::debug!(%error, "the verified estimate failed; pricing the reads one by one");
-            estimate(&self.sim_env)
         })?;
         let total = frame_tree_total(&frame_gas, cost);
         Ok(FrameTreeGas { frame_gas, total })
