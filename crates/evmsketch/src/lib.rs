@@ -711,8 +711,8 @@ impl DefaultEvmSketchExecutor {
     /// `basefee` comes from the header (0 for pre-EIP-1559 blocks).
     /// `spec` is the pre-computed `SpecId` stored at build time;
     /// `difficulty` carries the legacy PoW value (zero post-Merge).
-    /// `verify_observations` is off: only the signed-path estimators, which read the state the
-    /// trace ran on, turn it on.
+    /// `verify_observations` is off: the signed-path estimators, which read the state the trace
+    /// ran on, turn it on, and [`MidBlockState`] tries it first.
     pub fn sim_env(&self) -> SimEnvOpts {
         let header = self.sketch.anchor.header();
         SimEnvOpts {
@@ -1092,21 +1092,41 @@ impl MidBlockState {
         CacheDB::new(std::sync::Arc::clone(&self.db))
     }
 
+    /// The environment that runs a program's pins as settlement does.
+    fn verified(&self) -> SimEnvOpts {
+        SimEnvOpts {
+            verify_observations: true,
+            ..self.sim_env.clone()
+        }
+    }
+
     /// Gas to apply the flat program `state_updates` from `contract_address`: see
     /// [`gas_analyzer_estimator::estimate_state_changes_gas`].
+    ///
+    /// The program runs with its checks first, as settlement runs it: its reads share one
+    /// transaction, so a slot or account the first warms is warm for the rest. The replayed state
+    /// should be the one the trace ran on, but nothing guarantees it, so if a pin doesn't hold, or
+    /// the run fails for any other reason, the program is priced unpinned instead, each read
+    /// measured on its own (see [`SimEnvOpts::verify_observations`]).
     pub fn estimate_state_changes_gas(
         &self,
         contract_address: Address,
         caller_address: Address,
         state_updates: &[StateUpdate],
     ) -> Result<u64> {
-        gas_analyzer_estimator::estimate_state_changes_gas(
-            &mut self.layer(),
-            contract_address,
-            caller_address,
-            state_updates,
-            &self.sim_env,
-        )
+        let estimate = |sim_env: &SimEnvOpts| {
+            gas_analyzer_estimator::estimate_state_changes_gas(
+                &mut self.layer(),
+                contract_address,
+                caller_address,
+                state_updates,
+                sim_env,
+            )
+        };
+        estimate(&self.verified()).or_else(|error| {
+            tracing::debug!(%error, "the verified estimate failed; pricing the reads one by one");
+            estimate(&self.sim_env)
+        })
     }
 
     /// The call tree of the transaction [`Self::estimate_state_changes_gas`] runs, e.g. to find
@@ -1130,20 +1150,27 @@ impl MidBlockState {
 
     /// Prices `frames` (root first) the way [`call_to_frame_tree_with_evmsketch`] prices a live
     /// tree: the frames run in execution order on one state, and the per-frame nesting overhead is
-    /// added for every frame past the root.
+    /// added for every frame past the root. Each frame runs with its checks first, falling back to
+    /// pricing them unpinned, as [`Self::estimate_state_changes_gas`] does.
     pub fn estimate_frame_tree_gas(
         &self,
         frames: &[FrameProgram],
         sender: Address,
         cost: &NestingCostModel,
     ) -> Result<FrameTreeGas> {
-        let frame_gas = gas_analyzer_estimator::estimate_frame_tree_gas(
-            &mut self.layer(),
-            frames,
-            sender,
-            self.sim_env.value,
-            &self.sim_env,
-        )?;
+        let estimate = |sim_env: &SimEnvOpts| {
+            gas_analyzer_estimator::estimate_frame_tree_gas(
+                &mut self.layer(),
+                frames,
+                sender,
+                self.sim_env.value,
+                sim_env,
+            )
+        };
+        let frame_gas = estimate(&self.verified()).or_else(|error| {
+            tracing::debug!(%error, "the verified estimate failed; pricing the reads one by one");
+            estimate(&self.sim_env)
+        })?;
         let total = frame_tree_total(&frame_gas, cost);
         Ok(FrameTreeGas { frame_gas, total })
     }
