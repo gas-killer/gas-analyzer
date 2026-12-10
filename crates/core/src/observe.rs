@@ -18,8 +18,12 @@
 //! the trace ran on resolves the markers ([`resolve_code_sizes`]), and one without falls back to
 //! the check ([`unpin_stateless_reads`]). A pricer running on state the pins may not
 //! hold against leaves them out (see [`crate::heuristic::unpinned_for_pricing`]).
+//!
+//! A `STATICCALL` a contract makes to its own address is not pinned at all when it can run as
+//! part of the program (see `self_reads`): its own-storage reads are the program's, and what it
+//! reads outside is pinned inside it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
 use alloy_rpc_types::trace::geth::StructLog;
@@ -77,6 +81,112 @@ pub(crate) fn memory_slice(log: &StructLog, offset: usize, len: usize) -> Vec<u8
 pub(crate) fn stack_top(log: &StructLog, i: usize) -> Option<U256> {
     let stack = log.stack.as_ref()?;
     stack.len().checked_sub(i + 1).map(|at| stack[at])
+}
+
+/// The `STATICCALL`s, by struct-log index, that a contract makes to its own address and that a
+/// walk may run as part of the caller's program instead of checking them.
+///
+/// Such a read sees only its caller's own storage and the world outside it. The storage is the
+/// program's own, which settlement never re-checks however the program read it; what it read
+/// outside is pinned where it happened, as for a `DELEGATECALL` into library code. Checking the
+/// whole read instead would run all of it again at settlement, own-storage reads included. A
+/// `CALL` it makes runs in its static context, so it changes nothing: the walks check it like a
+/// `STATICCALL` (see [`call_check`]).
+///
+/// A read qualifies when it opened a frame and returned success, and nothing in its subtree ran
+/// a `CREATE` or `CREATE2` or had a frame fail. A failed read can't always be checked where it
+/// happened (see [`Await::resolve`]); a failed frame takes what it pinned with it, though what it
+/// observed may still have steered the read; and the legacy walk keeps a failed `DELEGATECALL`'s
+/// ops, including one that failed for writing in the static context (gas-analyzer#178). So such
+/// a read keeps its own check, as does a reverted one. `root` is the storage context of the
+/// trace's first frame.
+pub(crate) fn self_reads(logs: &[StructLog], root: Address) -> HashSet<usize> {
+    /// An open call of any kind; `read` is set for a read of the caller's own address.
+    struct Open {
+        depth: u64,
+        read: Option<usize>,
+        entered: bool,
+        disqualified: bool,
+    }
+    fn disqualify(open: &mut [Open]) {
+        for call in open {
+            call.disqualified = true;
+        }
+    }
+    let mut out = HashSet::new();
+    // Each open frame's depth and storage context; `None` for a deployment's.
+    let mut contexts: Vec<(u64, Option<Address>)> = vec![(1, Some(root))];
+    let mut pending: Option<(u64, Option<Address>)> = None;
+    let mut open: Vec<Open> = Vec::new();
+    for (step, log) in logs.iter().enumerate() {
+        let depth = log.depth;
+        if let Some((parent, ctx)) = pending.take()
+            && depth == parent + 1
+        {
+            contexts.push((depth, ctx));
+        }
+        if let Some(call) = open.last_mut()
+            && depth == call.depth + 1
+        {
+            call.entered = true;
+        }
+        while let Some(call) = open.last()
+            && depth <= call.depth
+        {
+            let call = open.pop().expect("just looked");
+            let succeeded =
+                depth == call.depth && stack_top(log, 0).is_some_and(|flag| !flag.is_zero());
+            if !succeeded {
+                disqualify(&mut open);
+            }
+            if let Some(read) = call.read
+                && call.entered
+                && succeeded
+                && !call.disqualified
+            {
+                out.insert(read);
+            }
+        }
+        while contexts.last().is_some_and(|(d, _)| *d > depth) {
+            contexts.pop();
+        }
+        if log.error.is_some() {
+            continue;
+        }
+        let ctx = contexts.last().and_then(|(_, ctx)| *ctx);
+        let callee = || stack_top(log, 1).map(|word| Address::from_word(word.into()));
+        match log.op.as_ref() {
+            op @ ("CALL" | "STATICCALL") => {
+                let callee = callee();
+                let read =
+                    (op == "STATICCALL" && callee.is_some() && callee == ctx).then_some(step);
+                open.push(Open {
+                    depth,
+                    read,
+                    entered: false,
+                    disqualified: false,
+                });
+                pending = Some((depth, callee));
+            }
+            "CREATE" | "CREATE2" => {
+                disqualify(&mut open);
+                pending = Some((depth, None));
+            }
+            // Tracked for their outcome only: a failed one is rolled back with whatever it
+            // pinned, and the legacy walk would keep its ops anyway (gas-analyzer#178).
+            "DELEGATECALL" | "CALLCODE" => {
+                open.push(Open {
+                    depth,
+                    read: None,
+                    entered: false,
+                    disqualified: false,
+                });
+                pending = Some((depth, ctx));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn usize_of(value: Option<U256>, what: &str) -> Result<usize> {
@@ -214,16 +324,22 @@ pub(crate) fn call_pin(success: bool, value_sent: bool, returndata: &[u8]) -> B2
 /// for a read of a precompile, which needs no pin.
 pub(crate) fn static_check(log: &StructLog) -> Result<Option<StateUpdate>> {
     // Stack, top first: gas, address, argsOffset, argsSize, retOffset, retSize.
+    read_check(log, 2)
+}
+
+/// The check of a read whose args offset and size sit `args_at` and `args_at + 1` below the top
+/// of its stack, the address one below the top.
+fn read_check(log: &StructLog, args_at: usize) -> Result<Option<StateUpdate>> {
     let target = Address::from_word(
         stack_top(log, 1)
-            .ok_or_else(|| anyhow::anyhow!("STATICCALL log has no address"))?
+            .ok_or_else(|| anyhow::anyhow!("read log has no address"))?
             .into(),
     );
     if is_precompile(target) {
         return Ok(None);
     }
-    let offset = usize_of(stack_top(log, 2), "STATICCALL args offset")?;
-    let len = usize_of(stack_top(log, 3), "STATICCALL args size")?;
+    let offset = usize_of(stack_top(log, args_at), "read args offset")?;
+    let len = usize_of(stack_top(log, args_at + 1), "read args size")?;
     Ok(Some(StateUpdate::StaticCallCheck(
         IStateUpdateTypes::StaticCallCheck {
             target,
@@ -231,6 +347,14 @@ pub(crate) fn static_check(log: &StructLog) -> Result<Option<StateUpdate>> {
             resultHash: B256::ZERO,
         },
     )))
+}
+
+/// A `CALL` an emitting frame made in a static context, as the check of a read: static, it can
+/// change nothing and sends no value, so settlement checks it as the `STATICCALL` it amounts to.
+/// `None` for a call to a precompile, which needs no pin.
+pub(crate) fn call_check(log: &StructLog) -> Result<Option<StateUpdate>> {
+    // Stack, top first: gas, address, value, argsOffset, argsSize, retOffset, retSize.
+    read_check(log, 3)
 }
 
 /// The marker a `CODEHASH_CHECK` from `EXTCODESIZE` carries until [`resolve_code_sizes`] replaces
