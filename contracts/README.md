@@ -48,8 +48,8 @@ forge build
 forge test
 ```
 
-The compiled ABI artifacts (in `out/`) are referenced by the Rust `gas-analyzer-anvil` and
-`gas-analyzer-estimator` crates via the `abis/` directory at the workspace root. After changing an
+The compiled ABI artifacts (in `out/`) are referenced by the Rust
+`gas-analyzer-estimator` crate via the `abis/` directory at the workspace root. After changing an
 estimator, copy its artifact there, for example:
 
 ```bash

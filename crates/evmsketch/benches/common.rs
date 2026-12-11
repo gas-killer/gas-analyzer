@@ -188,6 +188,7 @@ pub fn load_replay_fixtures() -> Option<(Vec<PrecedingTx>, CacheDB<EmptyDB>, Sim
                 nonce: snap.nonce,
                 code: Some(bytecode),
                 code_hash,
+                ..Default::default()
             },
         );
         for (slot, value) in snap.storage {

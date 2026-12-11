@@ -1,6 +1,6 @@
 //! EvmSketch-based gas estimation module.
 //!
-//! This module provides Anvil-free gas estimation using sp1-contract-call's
+//! This module provides gas estimation using sp1-contract-call's
 //! EvmSketch for simulating StateChangeHandler execution.
 //!
 //! State updates are extracted using the shared `core::trace` module
@@ -13,7 +13,7 @@ use alloy::rpc::types::trace::geth::{CallFrame, DiffMode};
 use alloy_eips::BlockId;
 use alloy_eips::BlockNumberOrTag;
 use alloy_genesis::ChainConfig;
-use alloy_hardforks::{EthereumChainHardforks, EthereumHardfork, EthereumHardforks, ForkCondition};
+use alloy_hardforks::{EthereumChainHardforks, EthereumHardfork, ForkCondition};
 use alloy_provider::Provider;
 use alloy_provider::RootProvider;
 use alloy_provider::ext::DebugApi;
@@ -21,7 +21,7 @@ use alloy_provider::network::{AnyNetwork, Ethereum};
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::stream::{self, StreamExt, TryStreamExt};
 use lru::LruCache;
-use reth_primitives::EthPrimitives;
+use reth_ethereum_primitives::EthPrimitives;
 use revm::database::CacheDB;
 use revm::primitives::hardfork::SpecId;
 use sp1_cc_client_executor::{ContractCalldata, ContractInput};
@@ -109,28 +109,6 @@ fn gnosis_hardforks() -> EthereumChainHardforks {
             ForkCondition::Timestamp(1_746_021_820),
         ),
     ])
-}
-
-/// Whether the chain runs Glamsterdam at `timestamp`. This revm predates it, so such blocks are
-/// priced under Osaka: the state-update program is unaffected, but gas figures and gas-sensitive
-/// execution can differ from the chain (#217). Glamsterdam's execution fork is `Amsterdam`, which
-/// only Sepolia schedules today; mainnet and `gnosis_hardforks()` don't.
-fn runs_unsupported_hardfork(hardforks: &EthereumChainHardforks, timestamp: u64) -> bool {
-    hardforks.is_amsterdam_active_at_timestamp(timestamp)
-}
-
-fn warn_if_unsupported_hardfork(chain_id: u64, hardforks: &EthereumChainHardforks, timestamp: u64) {
-    // Once per process, not per chain: every build on a post-fork chain would otherwise repeat it.
-    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if runs_unsupported_hardfork(hardforks, timestamp)
-        && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
-    {
-        tracing::warn!(
-            chain_id,
-            "chain runs Glamsterdam but this revm predates it; pricing under Osaka, so gas \
-             estimates and gas-sensitive execution may differ from the chain"
-        );
-    }
 }
 
 mod local_scan;
@@ -501,8 +479,7 @@ impl EvmSketchExecutorBuilder {
             .map_err(|e| anyhow!("Failed to build EvmSketch: {}", e))?;
 
         let header = sketch.anchor.header();
-        let spec = alloy_evm::spec(&hardforks, header);
-        warn_if_unsupported_hardfork(chain_id, &hardforks, header.timestamp);
+        let spec = spec_override().unwrap_or_else(|| alloy_evm::spec(&hardforks, header));
 
         Ok(EvmSketchExecutor {
             sketch,
@@ -819,7 +796,7 @@ impl GasKillerEvmSketchDefault {
         caller_address: Address,
         state_updates: &[StateUpdate],
     ) -> Result<u64> {
-        // Use block_number - 1 (pre-transaction state), matching the Anvil path.
+        // Use block_number - 1: the state before the transaction.
         let state_block = self.executor.anchor_block_number().saturating_sub(1);
         let simple_db = SimpleRpcDb::new(self.executor.sketch.provider.clone(), state_block);
         let reads = std::sync::Arc::new(read_cache::ReadCache::new(simple_db));
@@ -1672,7 +1649,7 @@ async fn local_observation<P: Provider + DebugApi>(
         async {
             // The values the node gives the call, which can differ from the block's header.
             let node_env = gas_analyzer_rpc::get_simulated_env_with_profile(
-                provider, tx_request, block, profile,
+                provider, tx_request, block, profile, node_spec,
             )
             .await
             .map_err(ReplayFetch::Probe)?;
@@ -1697,20 +1674,8 @@ async fn local_observation<P: Provider + DebugApi>(
             return None;
         }
     };
-    // The fork the node ran the call under, from the block it ran it in. A chain the analyzer has
-    // no fork schedule for runs under revm's default; a fork that changed what the call did would
-    // show up as a divergence.
-    let spec = chain_id_to_genesis_and_spec(node_env.chain_id)
-        .map(|(_, hardforks)| {
-            alloy_evm::spec_by_timestamp_and_block_number(
-                &hardforks,
-                node_env.timestamp,
-                node_env.number,
-            )
-        })
-        .unwrap_or_default();
     let env = local_scan::ScanEnv {
-        spec,
+        spec: node_spec(&node_env),
         node: node_env,
     };
     let (diff, frame, tx) = (diff.clone(), frame.clone(), tx_request.clone());
@@ -1733,6 +1698,66 @@ async fn local_observation<P: Provider + DebugApi>(
             None
         }
     }
+}
+
+/// Names the fork every call is priced under, in place of the chain's own schedule: a revm fork
+/// name such as `Osaka` or `Amsterdam`.
+///
+/// For test networks only. A node that runs a chain under some other fork than the chain's own
+/// schedule, such as an anvil fork of Sepolia pinned with `--hardfork osaka`, otherwise diverges
+/// from every local replay. Set against a real chain, it misprices every call.
+pub const SPEC_OVERRIDE_ENV: &str = "GAS_ANALYZER_SPEC";
+
+/// The fork [`SPEC_OVERRIDE_ENV`] names, read once.
+fn spec_override() -> Option<SpecId> {
+    static OVERRIDE: std::sync::OnceLock<Option<SpecId>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let name = std::env::var(SPEC_OVERRIDE_ENV).ok()?;
+        parse_spec_override(&name)
+    })
+}
+
+/// Parses a [`SPEC_OVERRIDE_ENV`] value; empty means unset. An unknown name is logged and ignored, so the analyzer
+/// falls back to the chain's schedule rather than failing every call.
+fn parse_spec_override(name: &str) -> Option<SpecId> {
+    if name.is_empty() {
+        return None;
+    }
+    match name.parse::<SpecId>() {
+        Ok(spec) => {
+            tracing::warn!(
+                ?spec,
+                "{SPEC_OVERRIDE_ENV} is set: pricing every call under this fork instead of the \
+                 chain's schedule (test networks only)"
+            );
+            Some(spec)
+        }
+        Err(_) => {
+            tracing::error!(
+                value = name,
+                "{SPEC_OVERRIDE_ENV} names no fork revm knows; using the chain's schedule"
+            );
+            None
+        }
+    }
+}
+
+/// The fork the node ran a call under, from the block it ran it in. A chain the analyzer has no
+/// fork schedule for runs under revm's default; a fork that changed what the call did would show
+/// up as a divergence, and one that changed its intrinsic cost as a failed probe.
+fn node_spec(node_env: &gas_analyzer_rpc::SimulatedEnv) -> SpecId {
+    if let Some(spec) = spec_override() {
+        return spec;
+    }
+    chain_id_to_genesis_and_spec(node_env.chain_id)
+        .map(|(_, hardforks)| {
+            alloy_evm::spec_by_timestamp_and_block_number(
+                &hardforks,
+                node_env.timestamp,
+                node_env.number,
+            )
+        })
+        .unwrap_or_default()
 }
 
 /// Which of the local replay's requests failed: a probe failure says the endpoint can't serve the
@@ -2699,6 +2724,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_parse_spec_override() {
+        assert_eq!(parse_spec_override("Osaka"), Some(SpecId::OSAKA));
+        assert_eq!(parse_spec_override("Amsterdam"), Some(SpecId::AMSTERDAM));
+        assert_eq!(parse_spec_override("NotAFork"), None);
+        assert_eq!(parse_spec_override(""), None);
+    }
+
     /// `chain_id_to_genesis_and_spec` must accept mainnet (1), Sepolia
     /// (11_155_111), and Gnosis (100) and reject anything else. Silently
     /// mapping an unknown chain ID to mainnet would let `sim_env()` derive
@@ -2790,20 +2823,21 @@ mod tests {
         );
     }
 
-    /// Sepolia's first Glamsterdam block (11_856_337) has timestamp 1_791_294_816. Mainnet has no
-    /// activation scheduled, so the warning must stay silent there until one is.
+    /// Sepolia's first Glamsterdam block (11_856_337) has timestamp 1_791_294_816: from there it
+    /// runs Amsterdam, which mainnet hasn't scheduled. Before revm 43 that block resolved to Osaka.
     #[test]
-    fn test_unsupported_hardfork_detects_sepolia_glamsterdam() {
+    fn test_sepolia_glamsterdam_resolves_to_amsterdam() {
         const SEPOLIA_GLAMSTERDAM: u64 = 1_791_294_816;
+        const BLOCK: u64 = 11_856_337;
         let (_, sepolia) = chain_id_to_genesis_and_spec(SEPOLIA_CHAIN_ID).unwrap();
         let (_, mainnet) = chain_id_to_genesis_and_spec(MAINNET_CHAIN_ID).unwrap();
+        let spec = |hf: &EthereumChainHardforks, timestamp| {
+            alloy_evm::spec_by_timestamp_and_block_number(hf, timestamp, BLOCK)
+        };
 
-        assert!(!runs_unsupported_hardfork(
-            &sepolia,
-            SEPOLIA_GLAMSTERDAM - 1
-        ));
-        assert!(runs_unsupported_hardfork(&sepolia, SEPOLIA_GLAMSTERDAM));
-        assert!(!runs_unsupported_hardfork(&mainnet, SEPOLIA_GLAMSTERDAM));
+        assert_eq!(spec(&sepolia, SEPOLIA_GLAMSTERDAM - 1), SpecId::OSAKA);
+        assert_eq!(spec(&sepolia, SEPOLIA_GLAMSTERDAM), SpecId::AMSTERDAM);
+        assert_ne!(spec(&mainnet, SEPOLIA_GLAMSTERDAM), SpecId::AMSTERDAM);
     }
 
     /// Gnosis Cancun activated at 1_710_181_820 — ~156 s before mainnet
@@ -3561,8 +3595,10 @@ mod tests {
         /// replay must start from the real pre-block state rather than an empty one.
         ///
         /// The probe writes a slot seeded non-zero, then records `gasleft()`. On chain that
-        /// write modifies an existing value; from empty state it would create one and cost
-        /// 17,100 gas more, shifting the recorded `gasleft()`.
+        /// write modifies an existing value; from empty state it would create one. Under
+        /// Amsterdam the regular cost of the two is the same, but a created slot also pays
+        /// EIP-8037 state gas (64 bytes at 1,530 gas each), and with no reservoir that comes out
+        /// of the gas `gasleft()` reads.
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "spawns a local anvil; run with --ignored"]
         async fn test_preceding_replay_reproduces_gasleft() {
@@ -3606,7 +3642,9 @@ mod tests {
                     hash
                 }
             };
-            let probe_hash = send(probe, 100_000).await;
+            // Room for two EIP-8037 slot creations (97,920 state gas each): slot 1 is new on
+            // chain, and the control below replays slot 0 as new too.
+            let probe_hash = send(probe, 300_000).await;
             let filler_hash = send(Address::repeat_byte(0xf1), 21_000).await;
             let _: serde_json::Value = provider
                 .raw_request("evm_mine".into(), ())
@@ -3681,10 +3719,12 @@ mod tests {
             let from_empty = empty_db
                 .storage_ref(probe, U256::from(1))
                 .expect("storage read");
+            let sstore_set_state_gas = revm::primitives::eip8037::SSTORE_SET_BYTES
+                * revm::primitives::eip8037::CPSB_GLAMSTERDAM;
             assert_eq!(
                 on_chain - from_empty,
-                U256::from(17_100),
-                "from empty state the 5 -> 1 write is priced as 0 -> 1 (22,100 vs 5,000 gas)"
+                U256::from(sstore_set_state_gas),
+                "from empty state the 5 -> 1 write is priced as 0 -> 1, which pays state gas"
             );
         }
 
@@ -3780,8 +3820,10 @@ mod tests {
             /// unbounded-profile tests need so `debug_traceCall` honors the lifted tx gas limit
             /// instead of clamping to the 30M default.
             ///
-            /// Pinned to Osaka unless `extra_args` names a `--hardfork`, so gas figures don't move
-            /// with the installed foundry's default fork (CI pins 1.8.5; local installs drift).
+            /// Pinned to Amsterdam unless `extra_args` names a `--hardfork`, so gas figures don't
+            /// move with the installed foundry's default fork (CI pins 1.9.0, on the same revm as
+            /// the analyzer; local installs drift). Amsterdam because the tests run Sepolia's chain
+            /// id at today's timestamps, which the estimator prices under Amsterdam.
             async fn spawn_with(extra_args: &[&str]) -> LocalAnvil {
                 // Grab a free port, release it, and hand it to anvil. The tiny
                 // reuse window is acceptable for tests.
@@ -3796,7 +3838,7 @@ mod tests {
                     .args(if extra_args.contains(&"--hardfork") {
                         &[][..]
                     } else {
-                        &["--hardfork", "osaka"][..]
+                        &["--hardfork", "amsterdam"][..]
                     })
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -3974,11 +4016,10 @@ mod tests {
         /// default 31337 has no genesis or hardfork schedule to anchor a `SpecId` against.
         /// Tests that stop at extraction do not need this; ones that go through the estimate do.
         ///
-        /// Like every [`LocalAnvil`], it runs Osaka, the fork the estimator prices Sepolia under
-        /// (see `runs_unsupported_hardfork`). The pin matters most here: with chain id 11155111,
-        /// anvil's default follows Sepolia's schedule, which from foundry 1.9 includes Amsterdam.
-        /// Its state-creation repricing makes the node charge several times the replay's gas for
-        /// new slots, so a call that fits its gas limit under Osaka runs out of gas on the node.
+        /// Like every [`LocalAnvil`], it runs Amsterdam, the fork the estimator prices Sepolia
+        /// under today. The pin matters here: node and replay must agree on the fork, or
+        /// Amsterdam's state-creation repricing makes one charge several times the other's gas
+        /// for new slots.
         async fn spawn_as_sepolia() -> LocalAnvil {
             spawn_as_sepolia_with(&[]).await
         }
@@ -4431,8 +4472,19 @@ mod tests {
             let provider = anvil.provider();
             let consumer = address!("0x0000000000000000000000000000000000001001");
             // A hundred-slot writer, so the parse cost is decisively non-zero rather than
-            // riding on clock granularity, while the call still fits the request's gas.
+            // riding on clock granularity. Seeding the slots makes each write a modification:
+            // under Amsterdam a hundred slot creations would cost about 10M of state gas, far
+            // past the request's 3M.
             set_code(&provider, consumer, hundred_slot_writer_code()).await;
+            for slot in 1..=100u8 {
+                set_storage(
+                    &provider,
+                    consumer,
+                    B256::with_last_byte(slot),
+                    B256::with_last_byte(0xff),
+                )
+                .await;
+            }
             let block = provider.get_block_number().await.expect("block number");
             let cache = EvmSketchExecutorCache::new(4);
 
@@ -5032,6 +5084,18 @@ mod tests {
         // must still fit in one on-chain transaction.
         // ========================================================================
 
+        /// Anvil for the unbounded profile: `--disable-block-gas-limit` lifts the block's gas
+        /// limit, and the fork is pinned to Osaka.
+        ///
+        /// Under Amsterdam (EIP-8037), anvil keeps EIP-7825's 16,777,216 cap on a call's
+        /// regular gas even with the block limit lifted, so the 40M-gas loops below run out of
+        /// gas whatever the request's limit. reth v2.7.0, which the sim nodes run, lifts that cap
+        /// for `eth_call` and `debug_traceCall` under every fork, so Osaka is the anvil fork that
+        /// behaves like the production node here.
+        async fn spawn_unbounded() -> LocalAnvil {
+            LocalAnvil::spawn_with(&["--disable-block-gas-limit", "--hardfork", "osaka"]).await
+        }
+
         /// ~40M-gas busy loop (1,000,000 iterations × ~40 gas), then exactly one
         /// SSTORE(1, 0x42) and one LOG1(topic 0xee) — a minimal payload with
         /// compute far beyond a 30M block.
@@ -5060,7 +5124,8 @@ mod tests {
             hex_code("6103e8 5b 80 15 6015 57 80 6001 90 55 6001 90 03 6003 56 5b 00")
         }
 
-        /// The same loop over slots 100 down to 1, about 2.2M gas.
+        /// The same loop over slots 100 down to 1, writing each slot its own index. About 2.2M
+        /// gas under Osaka; under Amsterdam each slot it creates also costs 97,920 state gas.
         fn hundred_slot_writer_code() -> Bytes {
             hex_code("6064 5b 80 15 6014 57 80 6001 90 55 6001 90 03 6002 56 5b 00")
         }
@@ -5081,7 +5146,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "spawns a local anvil; requires foundry on PATH"]
         async fn chain_profile_oog_after_a_write_is_an_evm_failure() {
-            let anvil = LocalAnvil::spawn_with(&["--disable-block-gas-limit"]).await;
+            let anvil = spawn_unbounded().await;
             let provider = anvil.provider();
             let consumer = address!("0x0000000000000000000000000000000000002003");
             set_code(&provider, consumer, write_then_gigagas_code()).await;
@@ -5108,7 +5173,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "spawns a local anvil; requires foundry on PATH"]
         async fn test_unbounded_profile_extracts_beyond_block_gas_limit() {
-            let anvil = LocalAnvil::spawn_with(&["--disable-block-gas-limit"]).await;
+            let anvil = spawn_unbounded().await;
             let provider = anvil.provider();
             let consumer = address!("0x0000000000000000000000000000000000002001");
             set_code(&provider, consumer, gigagas_burner_code()).await;
@@ -5169,7 +5234,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "spawns a local anvil; requires foundry on PATH"]
         async fn unbounded_profile_accepts_a_multi_slot_payload_that_fits() {
-            let anvil = LocalAnvil::spawn_with(&["--disable-block-gas-limit"]).await;
+            let anvil = spawn_unbounded().await;
             let provider = anvil.provider();
             let consumer = address!("0x0000000000000000000000000000000000002002");
             set_code(&provider, consumer, gigagas_two_slot_code()).await;
@@ -5208,7 +5273,7 @@ mod tests {
         #[tokio::test(flavor = "multi_thread")]
         #[ignore = "spawns a local anvil; requires foundry on PATH"]
         async fn unbounded_profile_rejects_a_payload_over_the_transaction_budget() {
-            let anvil = LocalAnvil::spawn_with(&["--disable-block-gas-limit"]).await;
+            let anvil = spawn_unbounded().await;
             let provider = anvil.provider();
             let consumer = address!("0x0000000000000000000000000000000000002004");
             set_code(&provider, consumer, thousand_slot_writer_code()).await;

@@ -1841,6 +1841,7 @@ mod tests {
             memory_size: None,
             storage: None,
             refund_counter: None,
+            ..Default::default()
         }
     }
 
@@ -1887,6 +1888,7 @@ mod tests {
             gas: 0,
             return_value: Default::default(),
             struct_logs: logs,
+            ..Default::default()
         }
     }
 

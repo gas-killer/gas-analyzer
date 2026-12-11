@@ -40,6 +40,10 @@ enum Command {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Both of rustls's crypto backends are compiled in (alloy 2's reqwest enables aws-lc-rs, ours
+    // ring), so it picks no default and the first TLS connection would panic. Errs only if one
+    // is already installed.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

@@ -217,6 +217,7 @@ impl SimpleRpcDb {
             nonce: proof.nonce,
             code_hash,
             code: Some(bytecode),
+            ..Default::default()
         })
     }
 
@@ -248,6 +249,7 @@ impl SimpleRpcDb {
             nonce,
             code_hash,
             code: Some(bytecode),
+            ..Default::default()
         })
     }
 }
@@ -365,6 +367,7 @@ pub async fn prefetch_slots_into_cache(
                 nonce: proof.nonce,
                 code_hash,
                 code: Some(bytecode),
+                ..Default::default()
             },
         );
 

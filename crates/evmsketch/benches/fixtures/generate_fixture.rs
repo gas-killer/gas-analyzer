@@ -17,6 +17,10 @@ const FIXTURE_PATH: &str = concat!(
 );
 
 fn main() -> Result<()> {
+    // Both of rustls's crypto backends are compiled in (alloy 2's reqwest enables aws-lc-rs, ours
+    // ring), so it picks no default and the first TLS connection would panic. Errs only if one
+    // is already installed.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let rpc_url = std::env::var("RPC_URL")
         .ok()
         .filter(|u| !u.trim().is_empty())

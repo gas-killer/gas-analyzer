@@ -101,6 +101,10 @@ struct AccountSnap {
 }
 
 fn main() -> Result<()> {
+    // Both of rustls's crypto backends are compiled in (alloy 2's reqwest enables aws-lc-rs, ours
+    // ring), so it picks no default and the first TLS connection would panic. Errs only if one
+    // is already installed.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let rpc_url = std::env::var("RPC_URL").expect("RPC_URL env var is required (Sepolia node)");
 
     // block_in_place inside SimpleRpcDb requires a multi-thread runtime.

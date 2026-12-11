@@ -73,6 +73,7 @@ struct CliArgs {
     /// Arguments were given but did not form a command (`cli t` with no hash, `cli x <HASH>`).
     /// Distinct from no arguments at all, which just asks for the usage text.
     unrecognized: bool,
+    /// `--anvil`/`--legacy`, kept only to refuse them: the anvil backend was removed.
     use_anvil: bool,
     debug: bool,
     /// `--owned`: contracts priced as if they had integrated the SDK alongside the root.
@@ -84,7 +85,7 @@ fn parse_args() -> CliArgs {
 }
 
 fn parse_args_from(args: &[String]) -> CliArgs {
-    // Check for --anvil flag
+    // The removed anvil backend's flags: refused rather than silently ignored.
     let use_anvil = args.iter().any(|a| a == "--anvil" || a == "--legacy");
 
     // Check for --debug flag
@@ -159,6 +160,10 @@ fn parse_args_from(args: &[String]) -> CliArgs {
 
 #[tokio::main]
 async fn main() {
+    // Both of rustls's crypto backends are compiled in (alloy 2's reqwest enables aws-lc-rs, ours
+    // ring), so it picks no default and the first TLS connection would panic. Errs only if one
+    // is already installed.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     dotenv::dotenv().ok();
     let cli_args = parse_args();
 
@@ -324,10 +329,14 @@ async fn execute_command(cli_args: CliArgs) -> Result<()> {
                 gas_price: receipt.effective_gas_price,
             };
 
+            if cli_args.use_anvil {
+                anyhow::bail!(
+                    "the anvil backend was removed; \
+                     the EvmSketch backend needs no flag"
+                );
+            }
+
             if !owned.is_empty() {
-                if cli_args.use_anvil {
-                    anyhow::bail!("--owned runs on the EvmSketch backend; drop --anvil");
-                }
                 #[cfg(feature = "evmsketch")]
                 return what_if::run(what_if::Inputs {
                     provider: &provider,
@@ -346,108 +355,6 @@ async fn execute_command(cli_args: CliArgs) -> Result<()> {
                 .await;
                 #[cfg(not(feature = "evmsketch"))]
                 anyhow::bail!("--owned needs the evmsketch feature");
-            }
-
-            #[cfg(feature = "anvil")]
-            if cli_args.use_anvil {
-                println!("Using Anvil-based implementation...");
-
-                use gas_analyzer_anvil::{GasKillerDefault, gas_estimate_tx};
-                use gas_analyzer_core::compute_state_updates;
-                use gas_analyzer_rpc::get_tx_trace;
-
-                // Initialize GasKiller with Anvil
-                let gk = GasKillerDefault::new(rpc_url.clone(), Some(block_number - 1))
-                    .await
-                    .context("failed to start the Anvil backend")?;
-
-                // Get trace and compute state updates
-                let trace = get_tx_trace(&provider, tx_hash, original_status).await?;
-                let gas_analyzer_core::TraceExtract {
-                    mut state_updates,
-                    skipped_opcodes,
-                    ..
-                } = compute_state_updates(trace, Some(to))?;
-                // A mined transaction's code can't be fetched as it ran: leave its code reads
-                // unpinned, as the report below does.
-                gas_analyzer_core::observe::drop_unresolved_code_sizes(&mut state_updates)?;
-
-                // Print state updates
-                println!("\n{}", "=== State Updates ===".green().bold());
-                println!("Total state updates: {}", state_updates.len());
-                for (i, update) in state_updates.iter().enumerate() {
-                    println!("  {}: {:?}", i + 1, update);
-                }
-                if !skipped_opcodes.is_empty() {
-                    println!(
-                        "\n{}: {}",
-                        "Skipped opcodes".yellow(),
-                        skipped_opcodes.into_iter().collect::<Vec<_>>().join(", ")
-                    );
-                }
-
-                // Get full gas estimate
-                let report = gas_estimate_tx(provider, tx_hash, &gk).await?;
-
-                // Print gas analysis
-                use gas_analyzer_core::SignatureType;
-
-                println!("\n{}", "=== Gas Analysis ===".blue().bold());
-                println!("Transaction: {tx_hash}");
-                println!(
-                    "Block: {} ({})",
-                    block_number,
-                    receipt.block_hash.unwrap_or_default()
-                );
-                println!("Gas used: {}", gas_used);
-                println!(
-                    "GasKiller base estimate (before signature floor): {} {}",
-                    report.gaskiller_base_gas_estimate,
-                    "(measured via Anvil)".cyan()
-                );
-                // Report the total estimate and savings for each signature scheme, since
-                // the Turetzky upper gas limit added to the base estimate differs per scheme.
-                for (signature_type, gas_estimate, gas_savings, percent_savings) in [
-                    (
-                        SignatureType::Bls,
-                        report.gaskiller_gas_estimate_bls,
-                        report.gas_savings_bls,
-                        report.percent_savings_bls,
-                    ),
-                    (
-                        SignatureType::Schnorr,
-                        report.gaskiller_gas_estimate_schnorr,
-                        report.gas_savings_schnorr,
-                        report.percent_savings_schnorr,
-                    ),
-                ] {
-                    println!(
-                        "\n{} (Turetzky upper gas limit: {})",
-                        format!("[{}]", signature_type.label()).bold(),
-                        signature_type.turetzky_upper_gas_limit()
-                    );
-                    println!("  GasKiller gas estimate: {}", gas_estimate);
-                    println!("  Gas savings: {} ({:.2}%)", gas_savings, percent_savings);
-                }
-                if let Some(error) = &report.error_log {
-                    let error = redact_rpc_url(error);
-                    if cli_args.debug {
-                        println!("{}: {}", "Error".red(), error);
-                    } else {
-                        println!(
-                            "{}: {}",
-                            "Error".red(),
-                            error.split('\n').next().unwrap_or("Unknown error")
-                        );
-                    }
-                }
-
-                return Ok(());
-            }
-
-            #[cfg(not(feature = "anvil"))]
-            if cli_args.use_anvil {
-                anyhow::bail!("Anvil feature not enabled. Rebuild with --features anvil");
             }
 
             // Default: Use EvmSketch
@@ -725,9 +632,7 @@ async fn execute_command(cli_args: CliArgs) -> Result<()> {
             }
 
             #[cfg(not(feature = "evmsketch"))]
-            anyhow::bail!(
-                "No execution backend available. Rebuild with --features evmsketch or --features anvil"
-            );
+            anyhow::bail!("No execution backend available. Rebuild with --features evmsketch");
         }
 
         Some(Commands::Opcodes(hash)) => {
@@ -761,15 +666,12 @@ fn usage() -> String {
          {} alias for t <HASH> --debug\n  \
          {} opcode usage by category, and the gas Gas Killer can remove\n\
          \nFlags:\n\n  \
-         {} Use Anvil-based implementation (requires --features anvil)\n  \
          {} Print full error details including RPC errors\n  \
          {} Price the transaction as a nested settlement in which these\n           \
          contracts, beside the root, had integrated the SDK\n\
          \nExamples:\n\n  \
-         # Default (EvmSketch - Anvil-free):\n  \
+         # Default:\n  \
          cargo run -- t <TX_HASH>\n\n  \
-         # With Anvil (legacy, more accurate gas estimates):\n  \
-         cargo run --features anvil -- --anvil t <TX_HASH>\n\n  \
          # What the root and C would have saved together as one nested tree:\n  \
          cargo run -- t <TX_HASH> --owned <C_ADDRESS>\n\n  \
          # Which opcodes the transaction spent its gas on:\n  \
@@ -777,7 +679,6 @@ fn usage() -> String {
         "t/tx <HASH>".bold(),
         "debug <HASH>".bold(),
         "o/opcodes <HASH>".bold(),
-        "--anvil".bold(),
         "--debug".bold(),
         "--owned <ADDR,...>".bold(),
     )

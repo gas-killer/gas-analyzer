@@ -1,7 +1,7 @@
 //! Heuristic gas estimation utilities.
 //!
 //! This module provides shared functions for estimating gas costs heuristically
-//! when exact measurement is not possible. Used by both Anvil and EvmSketch implementations.
+//! when exact measurement is not possible.
 //!
 //! # Known discrepancies
 //!

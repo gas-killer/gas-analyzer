@@ -1076,6 +1076,7 @@ mod tests {
             memory_size: None,
             storage: None,
             refund_counter: None,
+            ..Default::default()
         }
     }
 

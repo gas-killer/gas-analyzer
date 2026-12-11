@@ -12,16 +12,18 @@ name = "indexer-service"
 path = "src/main.rs"
 
 [dependencies]
+# Only to pick its crypto backend at startup: alloy 2 brings aws-lc-rs beside ring, so rustls has no default.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 indexer-api = { path = "../indexer-api" }
 indexer-rpc = { path = "../indexer-rpc" }
 indexer-store = { path = "../indexer-store" }
 indexer-resolver = { path = "../indexer-resolver" }
 
-alloy = { version = "1.0.37", features = ["rpc", "rpc-types"] }
-alloy-provider = { version = "1.0.37", features = ["debug-api"] }
+alloy = { version = "2.5.0", features = ["rpc", "rpc-types"] }
+alloy-provider = { version = "2.5.0", features = ["debug-api"] }
 
 anyhow = "1.0"
-alloy-rpc-types = "1.0.37"
+alloy-rpc-types = "2.5.0"
 bigdecimal = { version = "0.4", features = ["serde"] }
 thiserror = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
