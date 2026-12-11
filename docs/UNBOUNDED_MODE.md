@@ -1,7 +1,7 @@
 # Unbounded Simulation Mode (`SimProfile::Unbounded`)
 
 **Status:** Implemented (analyzer side) — guest-side mirroring required before slashing ships
-**Related:** [GAS_KILLER_SLASHING_SPEC.md](./GAS_KILLER_SLASHING_SPEC.md), [SP1_REVM_IMPLEMENTATION_SPEC.md](./SP1_REVM_IMPLEMENTATION_SPEC.md), solidity-sdk PR [#51](https://github.com/gas-killer/solidity-sdk/pull/51) (single-slot commitment — open, and not a prerequisite for this mode)
+**Related:** [GAS_KILLER_SLASHING_SPEC.md](https://github.com/gas-killer/gas-analyzer/blob/zk-avs-fraud-proofs-spec/docs/GAS_KILLER_SLASHING_SPEC.md) and [SP1_REVM_IMPLEMENTATION_SPEC.md](https://github.com/gas-killer/gas-analyzer/blob/zk-avs-fraud-proofs-spec/docs/SP1_REVM_IMPLEMENTATION_SPEC.md) (both only in open PR [#75](https://github.com/gas-killer/gas-analyzer/pull/75)), solidity-sdk PR [#51](https://github.com/gas-killer/solidity-sdk/pull/51) (single-slot commitment — open, and not a prerequisite for this mode)
 
 ## What it is
 
@@ -177,7 +177,7 @@ results:
 
 1. **Operators**, when extracting the update payload they BLS/ECDSA-sign.
 2. **This analyzer**, when simulating on a user's behalf.
-3. **The SP1 slashing guest** ([SP1_REVM_IMPLEMENTATION_SPEC.md](./SP1_REVM_IMPLEMENTATION_SPEC.md)),
+3. **The SP1 slashing guest** ([SP1_REVM_IMPLEMENTATION_SPEC.md](https://github.com/gas-killer/gas-analyzer/blob/zk-avs-fraud-proofs-spec/docs/SP1_REVM_IMPLEMENTATION_SPEC.md), PR #75),
    when a slasher re-executes the original function inside the zkVM to prove
    the signed updates wrong.
 

@@ -23,7 +23,7 @@
 //!
 //! 1. operators, when extracting the state-update payload they sign;
 //! 2. this analyzer, when simulating on a user's behalf;
-//! 3. the SP1 slashing guest (`docs/SP1_REVM_IMPLEMENTATION_SPEC.md`), when a
+//! 3. the SP1 slashing guest (`docs/SP1_REVM_IMPLEMENTATION_SPEC.md` in PR #75), when a
 //!    slasher re-executes the original function inside the zkVM to prove the
 //!    signed updates wrong.
 //!
