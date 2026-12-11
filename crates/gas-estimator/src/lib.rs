@@ -40,7 +40,7 @@ const EIP7825_TX_GAS_CAP: u64 = 1 << 24;
 /// Pre-Osaka blocks must not be capped — a legitimate ~30M-gas tx would
 /// otherwise OOG mid-execution during replay, which (in `transact_commit`)
 /// drops storage writes and silently corrupts the CacheDB.
-pub(crate) fn effective_tx_gas_limit(gas_limit: u64, spec: SpecId) -> u64 {
+pub fn effective_tx_gas_limit(gas_limit: u64, spec: SpecId) -> u64 {
     if spec >= SpecId::OSAKA {
         gas_limit.min(EIP7825_TX_GAS_CAP)
     } else {
